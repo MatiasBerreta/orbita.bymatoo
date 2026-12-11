@@ -94,6 +94,17 @@ public:
     // Limitador (se lee desde la interfaz)
     std::atomic<float> grForUi { 0.0f };       // reducción máxima desde la última lectura de la UI (dB)
     std::atomic<float> grRecentDb { 0.0f };    // máximo de los últimos ~3 s (dB)
+    std::atomic<float> clipGrForUi { 0.0f };   // clipper: reducción máxima desde la última lectura de la UI (dB)
+    std::atomic<float> clipRecentDb { 0.0f };  // clipper: máximo de los últimos ~3 s (dB)
+
+    // Límites de distorsión: el auto loudness no sube más allá de "suave" y baja si se pasa de "máximo";
+    // un cambio de COPILOTO que los pase se deshace solo.
+    static constexpr float kLimiterSoftDb = 3.0f, kLimiterMaxDb = 4.0f;
+    static constexpr float kClipSoftDb = 1.5f, kClipMaxDb = 2.5f;
+    static constexpr float kStagingPeakDb = -6.0f;   // la entrada se lleva a picos de -6 dBTP antes de procesar
+    static constexpr float kMaxAutoSatDrive = 2.5f;  // saturación del ANALIZAR: color suave, no volumen
+    bool distortionRisk() const { return grRecentDb.load() > kLimiterSoftDb || clipRecentDb.load() > kClipSoftDb; }
+    juce::String meterSummary() const;   // "-7.1 LUFS · TP -1.0 dBTP · limitador 2.3 dB · clipper 0.4 dB"
 
     // EQ y supresor (se leen desde la interfaz)
     orbita::EqEngine eq;
@@ -161,7 +172,27 @@ public:
     juce::String copilotoContext() const;
     std::vector<orbita::copiloto::ParamInfo> copilotoCatalog();
 
+    // Para los tests: reloj simulado (tiempo de audio) y el temporizador a mano
+    std::function<double()> clockForTest;
+    void tickForTest() { timerCallback(); }
+    void stopTimerForTest() { stopTimer(); }
+
 private:
+    double nowMs() const { return clockForTest ? clockForTest() : juce::Time::getMillisecondCounterHiRes(); }
+
+    // Vigilancia después de un cambio de COPILOTO: mide unos segundos de audio, informa en el chat
+    // y deshace el cambio si deja al limitador o al clipper por encima de los límites.
+    struct Watch
+    {
+        bool active = false;
+        int lineId = 0;
+        double since = 0.0, measuredMs = 0.0, lastTick = 0.0;
+        int lastBlocks = 0;
+        float maxLim = 0.0f, maxClip = 0.0f, baseLim = 0.0f, baseClip = 0.0f;
+    } watch;
+    void watchStep();
+    void startWatch (int lineId);
+    juce::String stagedBeforeCopiloto;   // gain staging que se hizo junto con el último cambio de COPILOTO
     std::unique_ptr<orbita::copiloto::Engine> copiloto;
     orbita::copiloto::ParamHistory copilotoHistory;
     orbita::Monitor monitor;
@@ -191,6 +222,7 @@ private:
     void referenceTimer();
     void renderReference (juce::AudioBuffer<float>& buffer, int numCh, juce::int64 hostPos, bool playing);
     juce::ValueTree preAnalysis;
+    float inMaxShortTerm = -100.0f;   // corto plazo máximo de la entrada durante el análisis (drops)
     void analysisStep();
     void detectProblems();
     void applyMaster();
@@ -240,7 +272,8 @@ private:
     double driveGain = 1.0;
     std::atomic<float> *loudOn = nullptr, *drive = nullptr, *clipOn = nullptr, *clipMode = nullptr, *clipThr = nullptr,
                        *release = nullptr, *loudAuto = nullptr;
-    std::atomic<float> grForTimer { 0.0f };
+    std::atomic<float> grForTimer { 0.0f }, clipGrForTimer { 0.0f };
+    float clipHoldTimer = 0.0f;
     std::atomic<bool> outResetRequested { false };
     bool lastLoudAuto = false;
     double loudAutoSince = 0.0, lastLoudAdjust = 0.0;

@@ -159,9 +159,9 @@ public:
         r.line ("SALIDA CORTO PLAZO", signedDb (st) + " LUFS");
         r.line ("OBJETIVO", juce::String (target, 1) + " LUFS");
         r.line (utf ("REDUCCI\xc3\x93N (3 s)"), gr > 0.05f ? "-" + juce::String (gr, 1) + " dB" : juce::String ("0.0 dB"),
-                gr > 6.0f ? Colours::danger : (gr > 3.0f ? Colours::warn : Colours::text));
+                gr > ApogeoProcessor::kLimiterMaxDb ? Colours::danger : (gr > ApogeoProcessor::kLimiterSoftDb ? Colours::warn : Colours::text));
 
-        static const char* states[] { "apagado", "midiendo\xe2\x80\xa6", "ajustando el empuje", "en el objetivo", "frenado: protege el kick" };
+        static const char* states[] { "apagado", "midiendo\xe2\x80\xa6", "ajustando el empuje", "en el objetivo", "frenado: limpio antes que fuerte" };
         const int s = juce::jlimit (0, 4, proc.loudAutoState.load());
         r.line ("AUTO LOUDNESS", utf (states[s]),
                 s == 0 ? Colours::textDim : (s == 4 ? Colours::warn : (s == 3 ? Colours::good : Colours::accent)));

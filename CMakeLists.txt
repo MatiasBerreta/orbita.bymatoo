@@ -79,6 +79,14 @@ if(ORB_BUILD_TESTS)
         JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="APOGEO.BYMATOO" JucePlugin_VersionString="1.0.0")
     target_link_libraries(UISnapshot PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 
+    # APOGEO: 5 temas sintéticos; arranque neutro, primer ANALIZAR y primer pedido a COPILOTO limpios
+    juce_add_console_app(MasterTest PRODUCT_NAME "MasterTest")
+    target_sources(MasterTest PRIVATE Tests/MasterTest.cpp
+                   Source/Apogeo/PluginProcessor.cpp Source/Apogeo/PluginEditor.cpp)
+    target_compile_definitions(MasterTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1
+        JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="APOGEO.BYMATOO" JucePlugin_VersionString="1.0.1")
+    target_link_libraries(MasterTest PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+
     # COPILOTO (Etapa 3): límites, pedido, respuestas y charla con API simulada (sin red ni API key)
     juce_add_console_app(CopilotoTest PRODUCT_NAME "CopilotoTest")
     target_sources(CopilotoTest PRIVATE Tests/CopilotoTest.cpp)

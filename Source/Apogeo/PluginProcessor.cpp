@@ -56,32 +56,32 @@ void ApogeoProcessor::updateInputStage()
     inputStage.setSettings (s);
 }
 
-// Gain staging automático (hilo de mensajes): lleva la entrada a -18 LUFS integrados,
-// sin dejar el true peak por encima de -3 dBTP. Límite de seguridad: ±18 dB.
+// Gain staging automático (hilo de mensajes): lleva los picos de la entrada a -6 dBTP,
+// para que la cadena trabaje a un nivel sano. Límite de seguridad: ±18 dB.
 void ApogeoProcessor::timerCallback()
 {
     autoLoudnessStep();
     updateLinearPhase();
     analysisStep();
     referenceTimer();
+    watchStep();
 
     const bool autoOn = inAuto->load() > 0.5f;
     if (autoOn && ! lastAuto)
     {
         inResetRequested.store (true);
-        autoSince = juce::Time::getMillisecondCounterHiRes();
+        autoSince = nowMs();
     }
     lastAuto = autoOn;
     if (! autoOn)
         return;
 
     const float integ = inLoudness.integrated.load();
-    const bool enoughTime = juce::Time::getMillisecondCounterHiRes() - autoSince > 3000.0;
+    const bool enoughTime = nowMs() - autoSince > 3000.0;
     if (integ <= -70.0f || ! enoughTime)
         return;
 
-    float g = -18.0f - integ;
-    g = juce::jmin (g, -3.0f - inTruePeak.truePeakDb());
+    float g = kStagingPeakDb - inTruePeak.truePeakDb();
     g = juce::jlimit (-18.0f, 18.0f, g);
     autoGainDb.store (g);
 
@@ -124,7 +124,7 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
     const bool softClip = clipMode->load() < 0.5f;
     limiter.setParams (ceilOs, release->load());
 
-    float gr = 0.0f;
+    float gr = 0.0f, clipGr = 0.0f;
     for (int start = 0; start < n; start += maxBlock)
     {
         const int len = juce::jmin (maxBlock, n - start);
@@ -135,12 +135,23 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
         const int un = (int) up.getNumSamples();
 
         if (doClip)
+        {
+            // reducción del clipper = cuánto bajó el pico más afectado (se mide para no empujar a ciegas)
+            float worst = 1.0f;
             for (float* p : { ul, ur })
             {
                 for (int i = 0; i < un; ++i)
-                    p[i] = softClip ? orbita::Clipper::soft (p[i], clipT) : orbita::Clipper::hard (p[i], clipT);
+                {
+                    const float x = p[i];
+                    const float y = softClip ? orbita::Clipper::soft (x, clipT) : orbita::Clipper::hard (x, clipT);
+                    if (std::fabs (x) > 1.0e-4f)
+                        worst = juce::jmin (worst, std::fabs (y) / std::fabs (x));
+                    p[i] = y;
+                }
                 if (ur == ul) break;
             }
+            clipGr = juce::jmax (clipGr, -juce::Decibels::gainToDecibels (worst, -60.0f));
+        }
 
         gr = juce::jmax (gr, limiter.process (ul, ur, un, on));
         oversampler->processSamplesDown (block);
@@ -161,17 +172,23 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
 
     if (gr > grForUi.load()) grForUi.store (gr);
     if (gr > grForTimer.load()) grForTimer.store (gr);
+    if (clipGr > clipGrForUi.load()) clipGrForUi.store (clipGr);
+    if (clipGr > clipGrForTimer.load()) clipGrForTimer.store (clipGr);
 }
 
 // AUTO LOUDNESS (hilo de mensajes): sube o baja el empuje para que las partes fuertes (drops)
-// lleguen al objetivo. Si el limitador ya reduce más de 6 dB, deja de subir para no aplastar el kick.
+// lleguen al objetivo, pero nunca a costa de distorsión: mide el limitador Y el clipper; no sube si
+// alguno pasa su límite "suave" y baja el empuje si alguno pasa el "máximo". Si no llega al objetivo
+// limpio, se queda más bajo y lo avisa (estado 4).
 void ApogeoProcessor::autoLoudnessStep()
 {
     grHoldTimer = juce::jmax (grForTimer.exchange (0.0f), grHoldTimer - 0.75f);
     grRecentDb.store (grHoldTimer);
+    clipHoldTimer = juce::jmax (clipGrForTimer.exchange (0.0f), clipHoldTimer - 0.5f);
+    clipRecentDb.store (clipHoldTimer);
 
     const bool autoOn = loudAuto->load() > 0.5f && loudOn->load() > 0.5f;
-    const double now = juce::Time::getMillisecondCounterHiRes();
+    const double now = nowMs();
     if (! autoOn)
     {
         loudAutoState.store (0);
@@ -193,9 +210,29 @@ void ApogeoProcessor::autoLoudnessStep()
         return;
     }
 
+    if (now - lastLoudAdjust < 750.0)
+        return;   // esperando que se asiente el último ajuste
+
+    // seguridad primero: si el limitador o el clipper se pasan del máximo, baja el empuje (también en los breaks)
+    const bool over = grHoldTimer > kLimiterMaxDb || clipHoldTimer > kClipMaxDb;
+    if (over)
+    {
+        if (auto* p = apvts.getParameter ("drive"))
+        {
+            const float cur = p->convertFrom0to1 (p->getValue());
+            const float excess = juce::jmax (grHoldTimer - kLimiterSoftDb, clipHoldTimer - kClipSoftDb);
+            const float next = juce::jmax (0.0f, cur - juce::jlimit (0.5f, 2.0f, excess));
+            if (next < cur - 0.05f)
+                p->setValueNotifyingHost (p->convertTo0to1 (next));
+        }
+        lastLoudAdjust = now;
+        loudAutoState.store (4);
+        return;
+    }
+
     loudMaxShortTerm = juce::jmax (st, loudMaxShortTerm - 0.05f);
-    if (st < loudMaxShortTerm - 4.0f || now - lastLoudAdjust < 750.0)
-        return;   // parte tranquila (intro / break) o esperando que se asiente el último ajuste
+    if (st < loudMaxShortTerm - 4.0f)
+        return;   // parte tranquila (intro / break)
 
     const float err = getTargetLufs() - st;
     if (std::fabs (err) < 0.3f)
@@ -204,11 +241,18 @@ void ApogeoProcessor::autoLoudnessStep()
         return;
     }
 
-    const float step = juce::jlimit (-1.5f, 1.5f, 0.6f * err);
-    if (step > 0.0f && grHoldTimer > 6.0f)
+    float step = juce::jlimit (-1.5f, 1.5f, 0.6f * err);
+    if (step > 0.0f)
     {
-        loudAutoState.store (4);
-        return;
+        // cerca de los límites sube de a poco; en el límite suave no sube más
+        const float roomLim = kLimiterSoftDb - grHoldTimer, roomClip = kClipSoftDb - clipHoldTimer;
+        const float room = juce::jmin (roomLim, roomClip);
+        if (room <= 0.0f)
+        {
+            loudAutoState.store (4);
+            return;
+        }
+        step = juce::jmin (step, juce::jmax (0.2f, room));
     }
 
     if (auto* p = apvts.getParameter ("drive"))
@@ -247,7 +291,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
         juce::NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "in_auto", 1 }, "Auto Gain", false));
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "dc_on", 1 }, "DC Removal", true));
-    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "sub_on", 1 }, "Subsonic", true));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "sub_on", 1 }, "Subsonic", false));
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "sub_freq", 1 }, "Subsonic Freq",
         juce::NormalisableRange<float> (10.0f, 60.0f, 0.5f, 0.6f), 25.0f, juce::AudioParameterFloatAttributes().withLabel ("Hz")));
     layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "sub_slope", 1 }, "Subsonic Slope",
@@ -257,11 +301,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "balance", 1 }, "Balance",
         juce::NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f, juce::AudioParameterFloatAttributes().withLabel ("%")));
 
-    // Loudness final
-    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "loud_on", 1 }, "Limiter", true));
+    // Loudness final (arranca apagado: con el plugin recién puesto el tema suena igual que sin él)
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "loud_on", 1 }, "Limiter", false));
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "drive", 1 }, "Drive",
         juce::NormalisableRange<float> (0.0f, 24.0f, 0.1f), 0.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
-    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "clip_on", 1 }, "Clipper", true));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "clip_on", 1 }, "Clipper", false));
     layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "clip_mode", 1 }, "Clip Mode",
         juce::StringArray { "Suave", "Duro" }, 0));
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "clip_thr", 1 }, "Clip Threshold",
@@ -354,7 +398,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "sat_on", 1 }, "Saturation", false));
     layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "sat_mode", 1 }, "Saturation Mode",
         juce::StringArray { "Cinta", juce::String::fromUTF8 ("V\xc3\xa1lvula"), "Transistor" }, 0));
-    layout.add (fl ("sat_drive", "Saturation Drive", 0.0f, 24.0f, 0.1f, 1.0f, 6.0f, "dB"));
+    layout.add (fl ("sat_drive", "Saturation Drive", 0.0f, 24.0f, 0.1f, 1.0f, 2.0f, "dB"));
     layout.add (fl ("sat_low", "Saturation Low", 0.0f, 100.0f, 1.0f, 1.0f, 50.0f, "%"));
     layout.add (fl ("sat_mid", "Saturation Mid", 0.0f, 100.0f, 1.0f, 1.0f, 100.0f, "%"));
     layout.add (fl ("sat_high", "Saturation High", 0.0f, 100.0f, 1.0f, 1.0f, 70.0f, "%"));
@@ -481,6 +525,8 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     driveGain = juce::Decibels::decibelsToGain ((double) drive->load());
     grForUi.store (0.0f);
     grForTimer.store (0.0f);
+    clipGrForUi.store (0.0f);
+    clipGrForTimer.store (0.0f);
 
     linearActive.store (eqPhase->load() > 0.5f);
     dynamics.setSplitActive (apvts.getRawParameterValue ("mb_on")->load() > 0.5f);
@@ -964,7 +1010,9 @@ void ApogeoProcessor::startAnalysis()
     problems.clear();
     analysis = {};
     analysisSeconds = 0.0;
+    inMaxShortTerm = -100.0f;
     analysisState = AnalysisState::listening;
+    inResetRequested.store (true);   // picos y loudness de la entrada: solo lo que se escucha ahora
     analyzer.enabled.store (true);
 }
 
@@ -972,6 +1020,8 @@ void ApogeoProcessor::analysisStep()
 {
     if (analysisState != AnalysisState::listening)
         return;
+    if (inLoudness.shortTerm.load() > -70.0f)
+        inMaxShortTerm = juce::jmax (inMaxShortTerm, inLoudness.shortTerm.load());
     analyzer.pull();
     analysisSeconds = analyzer.secondsWithSignal();
     if (analysisSeconds >= kAnalysisNeeded)
@@ -1101,13 +1151,22 @@ void ApogeoProcessor::applyMaster()
     const auto& st = orbita::kStyles[(size_t) getStyle()];
     const Tonal t (analysis, st);
 
-    // Entrada: sin DC, subsónico suave; si la mezcla viene muy baja, se sube
+    // Orden: 1) gain staging, 2) corrección (EQ, dinámica), 3) color (saturación), 4) estéreo,
+    // 5) volumen al final (clipper + limitador). El loudness se busca solo en el último paso.
+    setParam ("chain_order", 0.0f);
+
+    // 1 · Entrada: sin DC, subsónico suave y picos llevados a -6 dBTP (ni muy fuerte ni muy bajo)
     setParam ("dc_on", 1.0f);
     setParam ("sub_on", 1.0f);
     setParam ("sub_freq", 20.0f);
-    const float integ = inLoudness.integrated.load();
-    if (integ > -60.0f && integ < -24.0f)
-        setParam ("in_gain", juce::jlimit (0.0f, 18.0f, -18.0f - integ));
+    const float oldIn = inGain->load();
+    float newIn = oldIn;
+    const float rawPeak = inTruePeak.truePeakDb();
+    if (rawPeak > -70.0f)
+        newIn = juce::jlimit (-18.0f, 18.0f, std::round ((kStagingPeakDb - rawPeak) * 10.0f) / 10.0f);
+    setParam ("in_gain", newIn);
+    setParam ("in_auto", 0.0f);
+    const float stagingDelta = newIn - oldIn;   // el análisis se midió con la ganancia anterior
 
     // EQ tonal: corrige hacia la curva del estilo, al 60 % y con límites chicos (respeta la mezcla)
     setParam ("eq_on", 1.0f);
@@ -1135,7 +1194,7 @@ void ApogeoProcessor::applyMaster()
     setParam ("res_thr", 6.0f);
 
     // Dinámica: glue suave calibrado al nivel de los drops; de-esser si hay agudos filosos
-    const float level = analysis.maxRmsDb;   // nivel (pico de seno equivalente) de las partes fuertes
+    const float level = analysis.maxRmsDb + stagingDelta;   // nivel (pico de seno equivalente) de las partes fuertes, ya con la entrada ajustada
     const float ratio = st.glueRatio;
     setParam ("glue_on", 1.0f);
     setParam ("glue_ratio", ratio);
@@ -1153,10 +1212,10 @@ void ApogeoProcessor::applyMaster()
     setParam ("ds_thr", juce::jlimit (-50.0f, 0.0f, level - 16.0f));
     setParam ("ds_range", 3.0f);
 
-    // Saturación del estilo; si falta aire, un poco de exciter
+    // Color: saturación del estilo, moderada (nunca se usa para ganar volumen); si falta aire, un poco de exciter
     setParam ("sat_on", 1.0f);
     setParam ("sat_mode", (float) st.satMode);
-    setParam ("sat_drive", st.satDrive);
+    setParam ("sat_drive", juce::jmin (kMaxAutoSatDrive, 0.5f * st.satDrive));
     setParam ("sat_low", 50.0f);
     setParam ("sat_mid", 100.0f);
     setParam ("sat_high", 70.0f);
@@ -1175,14 +1234,27 @@ void ApogeoProcessor::applyMaster()
     setParam ("st_corr", analysis.sideRatio > 0.6f ? 1.0f : 0.0f);
     setParam ("st_corr_min", 0.0f);
 
-    // Loudness final: objetivo del estilo con auto loudness
+    // 5 · Volumen, al final: objetivo del estilo con auto loudness. El empuje inicial se calcula para
+    // quedar un poco por DEBAJO del objetivo y sin pasar los límites de distorsión (picos a -6 dBTP
+    // + empuje <= techo + reducción "suave"); el auto loudness termina de acercarlo, siempre limpio.
     setParam ("target", (float) st.targetIndex);
     setParam ("ceiling", -1.0f);
-    setParam ("loud_on", 1.0f);
     setParam ("clip_on", 1.0f);
     setParam ("clip_mode", 0.0f);
     setParam ("clip_thr", 1.5f);
     setParam ("release", st.limiterRelease);
+    {
+        float d = 0.0f;
+        if (inMaxShortTerm > -70.0f)
+        {
+            const float loudAfterStaging = inMaxShortTerm + newIn;   // corto plazo de los drops, ya con la entrada ajustada
+            d = getTargetLufs() - loudAfterStaging - 1.0f;           // 1 dB de margen: se acerca desde abajo
+        }
+        const float clean = (-1.0f - kStagingPeakDb) + kLimiterSoftDb;   // empuje que el limitador absorbe limpio
+        d = juce::jlimit (0.0f, clean, d);
+        setParam ("drive", std::round (d * 10.0f) / 10.0f);
+    }
+    setParam ("loud_on", 1.0f);
     setParam ("loud_auto", 1.0f);
     requestMeterReset();
 }
@@ -1614,21 +1686,49 @@ orbita::copiloto::Engine& ApogeoProcessor::getCopiloto()
             "Est\xc3\xa1s dentro de APOGEO, el plugin de mastering (Etapa 1). Va en una sola pista de Ableton con la mezcla ya exportada. "
             "Cadena: ENTRADA (ganancia, continua, subs\xc3\xb3nico) -> EQ de 6 bandas con supresor de resonancias -> DIN\xc3\x81MICA "
             "(multibanda, glue, transientes, de-esser) -> SATURACI\xc3\x93N (cinta, v\xc3\xa1lvula o transistor por banda) -> EST\xc3\x89REO "
-            "(ancho por banda, graves en mono, correcci\xc3\xb3n de correlaci\xc3\xb3n) -> LOUDNESS (limitador con techo de true peak y loudness autom\xc3\xa1tico) "
-            "-> SALIDA (dither). El orden de la cadena tambi\xc3\xa9n es un par\xc3\xa1metro. "
+            "(ancho por banda, graves en mono, correcci\xc3\xb3n de correlaci\xc3\xb3n) -> LOUDNESS (empuje, clipper y limitador con techo de true peak, "
+            "loudness autom\xc3\xa1tico) -> SALIDA (dither). "
             "Busc\xc3\xa1 un master competitivo y limpio sin cambiar la mezcla: en mastering los movimientos son chicos "
             "(EQ de \xc2\xb1" "0,5 a 2 dB, pocas dB de reducci\xc3\xb3n). Si el pedido es de mezcla (por ejemplo, subir solo la voz), "
-            "explic\xc3\xa1 que en un master se puede acercar con EQ o din\xc3\xa1mica, pero que lo ideal es hacerlo en SATELITE.");
+            "explic\xc3\xa1 que en un master se puede acercar con EQ o din\xc3\xa1mica, pero que lo ideal es hacerlo en SATELITE.\n"
+            "REGLAS DE MASTERING (obligatorias):\n"
+            "1) Gain staging primero: la entrada tiene que tener picos cerca de -6 dBTP antes de cualquier proceso (in_gain). "
+            "Si no lo est\xc3\xa1, APOGEO la ajusta solo antes de aplicar tus cambios.\n"
+            "2) Orden: primero correcci\xc3\xb3n (EQ, din\xc3\xa1mica), despu\xc3\xa9s color (saturaci\xc3\xb3n) y al final volumen (clipper y limitador).\n"
+            "3) El volumen se cambia con el objetivo (target) y el loudness autom\xc3\xa1tico (loud_auto), que nunca pasa los l\xc3\xadmites de distorsi\xc3\xb3n. "
+            "No uses el empuje (drive) para ganar volumen de golpe; con loudness autom\xc3\xa1tico prendido el empuje lo maneja APOGEO.\n"
+            "4) Saturaci\xc3\xb3n con moderaci\xc3\xb3n: sat_drive entre 0 y 3 dB, y nunca para ganar volumen.\n"
+            "5) L\xc3\xadmites de distorsi\xc3\xb3n: el limitador no deber\xc3\xad" "a reducir m\xc3\xa1s de 3 dB ni el clipper m\xc3\xa1s de 1,5 dB. "
+            "Si con eso no se llega al objetivo, decilo en vez de forzarlo. Unos segundos despu\xc3\xa9s de cada cambio tuyo APOGEO mide "
+            "y lo deshace solo si el limitador pasa 4 dB o el clipper 2,5 dB; vas a recibir esa medici\xc3\xb3n en el pr\xc3\xb3ximo pedido.\n"
+            "6) El primer cambio tiene que dar un master prolijo: mejor quedarse corto que exagerar.");
         h.context = [this] { return copilotoContext(); };
         h.catalog = [this] { return copilotoCatalog(); };
         h.apply = [this] (const std::vector<orbita::copiloto::Applied>& changes, const juce::String& label)
         {
+            // gain staging primero: si la entrada no está cerca de -6 dBTP, se ajusta en el mismo paso (y se deshace junto)
+            auto all = changes;
+            stagedBeforeCopiloto = {};
+            bool touchesIn = false;
+            for (auto& c : changes) touchesIn = touchesIn || c.id == "in_gain" || c.id == "in_auto";
+            const float rawPeak = inTruePeak.truePeakDb(), cur = inGain->load();
+            if (! touchesIn && inAuto->load() < 0.5f && rawPeak > -70.0f && std::abs (rawPeak + cur - kStagingPeakDb) > 3.0f)
+            {
+                orbita::copiloto::Applied a;
+                a.id = "in_gain"; a.name = "Input Gain"; a.unit = "dB";
+                a.before = cur;
+                a.after = juce::jlimit (-18.0f, 18.0f, std::round ((kStagingPeakDb - rawPeak) * 10.0f) / 10.0f);
+                a.reason = "gain staging";
+                all.insert (all.begin(), a);
+                stagedBeforeCopiloto = juce::String (cur, 1) + juce::String::fromUTF8 (" \xe2\x86\x92 ") + juce::String (a.after, 1) + " dB";
+            }
             undoManager.beginNewTransaction (label);
-            const bool ok = copilotoHistory.apply (apvts, changes);
+            const bool ok = copilotoHistory.apply (apvts, all);
             undoManager.beginNewTransaction();
             return ok;
         };
-        h.undo = [this] { return copilotoHistory.undo (apvts); };
+        h.undo = [this] { watch.active = false; return copilotoHistory.undo (apvts); };
+        h.applied = [this] (int lineId) { startWatch (lineId); };
         copiloto = std::make_unique<orbita::copiloto::Engine> (std::move (h));
     }
     return *copiloto;
@@ -1637,17 +1737,122 @@ orbita::copiloto::Engine& ApogeoProcessor::getCopiloto()
 std::vector<orbita::copiloto::ParamInfo> ApogeoProcessor::copilotoCatalog()
 {
     orbita::copiloto::CatalogRules rules;
-    rules.allow = [] (const juce::String& id)
+    const bool autoLoud = loudAuto->load() > 0.5f;
+    rules.allow = [autoLoud] (const juce::String& id)
     {
-        return ! id.startsWith ("mon_") && ! id.startsWith ("pol_");   // monitoreo e inversión de polaridad: solo a mano
+        if (id.startsWith ("mon_") || id.startsWith ("pol_")) return false;   // monitoreo e inversión de polaridad: solo a mano
+        if (id == "drive" && autoLoud) return false;                          // con loudness automático el empuje lo maneja APOGEO
+        return true;
     };
     rules.adjust = [] (orbita::copiloto::ParamInfo& p)
     {
         // ninguna banda de EQ se mueve más de ±6 dB
         if (p.id.length() == 7 && p.id.startsWith ("b") && p.id.endsWith ("_gain")) { p.min = -6.0f; p.max = 6.0f; }
         if (p.id == "ceiling") p.max = -0.1f;
+        if (p.id == "drive") { p.max = 12.0f; p.maxStep = 3.0f; }        // el volumen sube de a poco
+        if (p.id == "sat_drive") { p.max = 6.0f; p.maxStep = 2.0f; }     // saturación moderada
+        if (p.id == "in_gain") p.min = -18.0f, p.max = 18.0f;
+        if (p.id == "clip_thr") p.maxStep = 1.5f;
     };
     return orbita::copiloto::catalogFromApvts (apvts, rules);
+}
+
+juce::String ApogeoProcessor::meterSummary() const
+{
+    const auto u = [] (const char* s) { return juce::String::fromUTF8 (s); };
+    juce::String s;
+    s << "corto plazo " << db1 (loudness.shortTerm.load()) << u (" LUFS \xc2\xb7 integrado ") << db1 (loudness.integrated.load())
+      << u (" LUFS \xc2\xb7 true peak ") << db1 (truePeak.truePeakDb()) << u (" dBTP \xc2\xb7 limitador ")
+      << juce::String (grRecentDb.load(), 1) << u (" dB \xc2\xb7 clipper ") << juce::String (clipRecentDb.load(), 1) << " dB";
+    return s;
+}
+
+// Vigilancia después de un cambio de COPILOTO (hilo de mensajes, 4 veces por segundo)
+void ApogeoProcessor::startWatch (int lineId)
+{
+    if (copiloto == nullptr) return;
+    if (watch.active)   // el cambio anterior todavía no se había medido
+        copiloto->updateLine (watch.lineId, [] (orbita::copiloto::Line& l)
+        {
+            l.details.removeString (juce::String::fromUTF8 ("Midiendo el resultado\xe2\x80\xa6 (dale play)"));
+            l.details.add (juce::String::fromUTF8 ("Sin medir: lleg\xc3\xb3 otro cambio antes."));
+        });
+    watch = {};
+    watch.active = true;
+    watch.lineId = lineId;
+    watch.since = watch.lastTick = nowMs();
+    watch.lastBlocks = blockCounter.load();
+    watch.baseLim = grRecentDb.load();
+    watch.baseClip = clipRecentDb.load();
+    const auto staged = stagedBeforeCopiloto;
+    copiloto->updateLine (lineId, [staged] (orbita::copiloto::Line& l)
+    {
+        if (staged.isNotEmpty())
+            l.details.add (juce::String::fromUTF8 ("Gain staging primero: entrada ") + staged + juce::String::fromUTF8 (" (picos a -6 dBTP)."));
+        l.details.add (juce::String::fromUTF8 ("Midiendo el resultado\xe2\x80\xa6 (dale play)"));
+    });
+}
+
+void ApogeoProcessor::watchStep()
+{
+    if (! watch.active || copiloto == nullptr) return;
+    const auto u = [] (const char* s) { return juce::String::fromUTF8 (s); };
+
+    // ¿el cambio sigue aplicado? (si el productor lo deshizo, no hay nada que medir)
+    bool still = false;
+    for (auto& l : copiloto->getLines())
+        if (l.id == watch.lineId) still = ! l.undone && l.applied;
+    if (! still) { watch.active = false; return; }
+
+    const double now = nowMs();
+    const int blocks = blockCounter.load();
+    const bool playing = blocks != watch.lastBlocks && loudness.shortTerm.load() > -70.0f;
+    if (playing) watch.measuredMs += now - watch.lastTick;
+    watch.lastTick = now;
+    watch.lastBlocks = blocks;
+    if (! playing) return;
+    if (watch.measuredMs > 750.0)   // el primer instante todavía es el sonido de antes
+    {
+        watch.maxLim = juce::jmax (watch.maxLim, grRecentDb.load());
+        watch.maxClip = juce::jmax (watch.maxClip, clipRecentDb.load());
+    }
+    if (watch.measuredMs < 4000.0) return;
+
+    watch.active = false;
+    const auto summary = meterSummary();
+    const bool limOver = watch.maxLim > kLimiterMaxDb && watch.maxLim > watch.baseLim + 0.5f;
+    const bool clipOver = watch.maxClip > kClipMaxDb && watch.maxClip > watch.baseClip + 0.5f;
+    const juce::String peaks = u ("m\xc3\xa1ximos: limitador ") + juce::String (watch.maxLim, 1) + u (" dB, clipper ") + juce::String (watch.maxClip, 1) + " dB";
+    const juce::String measuring = u ("Midiendo el resultado\xe2\x80\xa6 (dale play)");
+
+    if (limOver || clipOver)
+    {
+        copilotoHistory.undo (apvts);
+        juce::String why = limOver ? u ("el limitador lleg\xc3\xb3 a ") + juce::String (watch.maxLim, 1) + u (" dB (m\xc3\xa1ximo 4)")
+                                   : u ("el clipper lleg\xc3\xb3 a ") + juce::String (watch.maxClip, 1) + u (" dB (m\xc3\xa1ximo 2,5)");
+        copiloto->updateLine (watch.lineId, [&] (orbita::copiloto::Line& l)
+        {
+            l.undone = true;
+            l.details.removeString (measuring);
+            l.details.add (u ("\xe2\x9a\xa0 Deshecho autom\xc3\xa1ticamente: ") + why + u (". As\xc3\xad distorsionaba."));
+        });
+        copiloto->post (orbita::copiloto::Line::error,
+                        u ("Deshice el \xc3\xbaltimo cambio solo: ") + why + u (". Los par\xc3\xa1metros volvieron a como estaban."));
+        copiloto->addNote (u ("(APOGEO deshizo autom\xc3\xa1ticamente tu \xc3\xbaltimo cambio porque ") + why
+                           + u (". Medici\xc3\xb3n con el cambio: ") + summary + u (". Propon\xc3\xa9 algo m\xc3\xa1s suave.)"));
+        return;
+    }
+
+    const bool risk = watch.maxLim > kLimiterSoftDb || watch.maxClip > kClipSoftDb;
+    copiloto->updateLine (watch.lineId, [&] (orbita::copiloto::Line& l)
+    {
+        l.details.removeString (measuring);
+        l.details.add (u ("Despu\xc3\xa9s del cambio: ") + summary);
+        if (risk)
+            l.details.add (u ("\xe2\x9a\xa0 Riesgo de distorsi\xc3\xb3n (") + peaks + u ("): conviene no subir m\xc3\xa1s el volumen."));
+    });
+    copiloto->addNote (u ("(Medici\xc3\xb3n despu\xc3\xa9s de tu \xc3\xbaltimo cambio: ") + summary + " (" + peaks + ")"
+                       + (risk ? u (". Hay riesgo de distorsi\xc3\xb3n: no subas m\xc3\xa1s el volumen.)") : juce::String (".)")));
 }
 
 juce::String ApogeoProcessor::copilotoContext() const
@@ -1664,7 +1869,18 @@ juce::String ApogeoProcessor::copilotoContext() const
       << " LUFS, LRA " << juce::String (loudness.lra.load(), 1) << " LU, true peak " << db1 (tp) << " dBTP";
     if (il > -70.0f && tp > -70.0f) s << ", PLR " << juce::String (tp - il, 1) << " dB";
     s << "\nEntrada: integrado " << db1 (inLoudness.integrated.load()) << " LUFS, true peak " << db1 (inTruePeak.truePeakDb()) << " dBTP\n";
-    s << juce::String::fromUTF8 ("Limitador: reducci\xc3\xb3n reciente ") << juce::String (grRecentDb.load(), 1) << " dB"
+    {
+        const float inPk = inTruePeak.truePeakDb();
+        if (inPk > -70.0f)
+            s << juce::String::fromUTF8 ("Gain staging: picos despu\xc3\xa9s de la ganancia de entrada ") << juce::String (inPk + inGain->load(), 1)
+              << " dBTP (objetivo -6)\n";
+    }
+    static const char* autoStates[] { "apagado", "midiendo", "ajustando el empuje", "en el objetivo",
+                                      "frenado: no llega al objetivo sin distorsionar" };
+    s << juce::String::fromUTF8 ("Reducci\xc3\xb3n reciente: limitador ") << juce::String (grRecentDb.load(), 1)
+      << juce::String::fromUTF8 (" dB (l\xc3\xadmite 3), clipper ") << juce::String (clipRecentDb.load(), 1)
+      << juce::String::fromUTF8 (" dB (l\xc3\xadmite 1,5)") << (distortionRisk() ? juce::String::fromUTF8 (" -> RIESGO DE DISTORSI\xc3\x93N") : juce::String())
+      << juce::String::fromUTF8 (" | loudness autom\xc3\xa1tico: ") << autoStates[juce::jlimit (0, 4, loudAutoState.load())]
       << " | latencia " << juce::String (juce::roundToInt (1000.0 * latencySamples.load() / juce::jmax (1.0, currentSampleRate.load()))) << " ms";
     if (hostBpm.load() > 0.0) s << " | BPM " << juce::String (hostBpm.load(), 1);
     s << "\n";

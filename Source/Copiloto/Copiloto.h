@@ -41,6 +41,7 @@ struct Host
     std::function<std::vector<ParamInfo>()> catalog;                         // parámetros permitidos, con valores actuales
     std::function<bool (const std::vector<Applied>&, const juce::String&)> apply;   // aplica guardando foto para deshacer
     std::function<bool()> undo;                                              // deshace el último cambio del copiloto
+    std::function<void (int lineId)> applied;                                // opcional: se aplicó la línea lineId (para verificarla)
 
     // Opcional: el plugin maneja sus propias herramientas (en vez de aplicar_cambios)
     juce::String system;                                                     // system prompt propio
@@ -262,6 +263,9 @@ public:
     // Nota para el próximo pedido a la API (resultado de una verificación, por ejemplo)
     void addNote (const juce::String& s) { pendingNote << s.trimEnd() << "\n"; }
 
+    // Línea propia del plugin en el chat (aviso o error)
+    void post (Line::Kind kind, const juce::String& text) { add ({ kind, text }); }
+
     void newChat()
     {
         history.clear();
@@ -341,7 +345,9 @@ private:
         if (ok) l.changes = v.applied;
         l.rejected = v.rejected;
         if (! ok) l.text << utf ("\n(No se pudieron aplicar los cambios.)");
+        const bool verify = ok && ! l.changes.empty() && host.applied;
         add (std::move (l));
+        if (verify) host.applied (lineCounter);
     }
 
     Host host;

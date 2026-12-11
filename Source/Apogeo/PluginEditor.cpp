@@ -741,12 +741,16 @@ void ApogeoEditor::paintReadouts (juce::Graphics& g, juce::Rectangle<float> area
         warns.push_back ({ "Por encima del objetivo (" + fmt (delta) + " LU)", Colours::warn });
     if (valid && plr < 6.0f)
         warns.push_back ({ "PLR bajo: el master puede estar aplastado", Colours::warn });
-    if (const float gr = proc.grRecentDb.load(); gr > 6.0f)
-        warns.push_back ({ "El limitador aplasta el kick (-" + juce::String (gr, 1) + " dB)", Colours::danger });
-    else if (gr > 3.0f)
+    if (const float gr = proc.grRecentDb.load(); gr > ApogeoProcessor::kLimiterMaxDb)
+        warns.push_back ({ utf ("Riesgo de distorsi\xc3\xb3n: limitador -") + juce::String (gr, 1) + " dB", Colours::danger });
+    else if (gr > ApogeoProcessor::kLimiterSoftDb)
         warns.push_back ({ "Limitador trabajando fuerte (-" + juce::String (gr, 1) + " dB)", Colours::warn });
+    if (const float cg = proc.clipRecentDb.load(); cg > ApogeoProcessor::kClipMaxDb)
+        warns.push_back ({ utf ("Riesgo de distorsi\xc3\xb3n: clipper -") + juce::String (cg, 1) + " dB", Colours::danger });
+    else if (cg > ApogeoProcessor::kClipSoftDb)
+        warns.push_back ({ "Clipper trabajando fuerte (-" + juce::String (cg, 1) + " dB)", Colours::warn });
     if (proc.loudAutoState.load() == 4)
-        warns.push_back ({ "Auto loudness frenado: no llega sin aplastar el kick", Colours::warn });
+        warns.push_back ({ "Auto loudness frenado: no llega al objetivo sin distorsionar", Colours::warn });
     if (warns.empty())
         warns.push_back ({ "Sin problemas detectados", Colours::good });
 

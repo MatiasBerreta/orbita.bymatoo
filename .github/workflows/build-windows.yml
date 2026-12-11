@@ -33,6 +33,12 @@ jobs:
           mkdir -p snapshots && cd snapshots
           ../build/UISnapshot_artefacts/Release/UISnapshot.exe
 
+      - name: APOGEO master test (5 temas, primer resultado limpio)
+        shell: bash
+        run: |
+          cd snapshots
+          ../build/MasterTest_artefacts/Release/MasterTest.exe
+
       - name: COPILOTO test (API simulada, sin red ni API key)
         shell: bash
         run: |
