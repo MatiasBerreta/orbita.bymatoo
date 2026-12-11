@@ -102,6 +102,32 @@ int main()
     pump (200);
     for (auto& p : proc->problems) std::printf ("  problema: %s\n", p.toRawUTF8());
 
+    // referencia sintética (ruido con más agudos y más ancha): analizar, instalar e igualar
+    {
+        juce::AudioBuffer<float> refBuf (2, (int) (15.0 * sr));
+        juce::Random rnd (7);
+        float lpL = 0.0f, lpR = 0.0f;
+        for (int i = 0; i < refBuf.getNumSamples(); ++i)
+        {
+            const float a = rnd.nextFloat() * 2.0f - 1.0f, b = rnd.nextFloat() * 2.0f - 1.0f;
+            lpL += 0.2f * (a - lpL); lpR += 0.2f * (b - lpR);
+            refBuf.setSample (0, i, 0.25f * (lpL + 0.3f * a) + 0.2f * (float) std::sin (2.0 * pi * 55.0 * i / sr));
+            refBuf.setSample (1, i, 0.25f * (lpR + 0.3f * b) + 0.2f * (float) std::sin (2.0 * pi * 55.0 * i / sr));
+        }
+        proc->installReference (ApogeoProcessor::analyseReference (refBuf, sr, "Referencia sintetica"));
+        const auto* ref = proc->getReference();
+        std::printf ("referencia: %.2f LUFS, TP %.2f, side %.2f\n", ref->lufs, ref->truePeak, ref->sideRatio);
+        proc->matchAll();
+        std::printf ("igualado: ancho medios %.0f %%, objetivo %.1f LUFS\n",
+                     proc->apvts.getRawParameterValue ("st_w_mid")->load(), proc->getTargetLufs());
+        if (std::abs (proc->getTargetLufs() - juce::jlimit (-20.0f, -4.0f, ref->lufs)) > 0.01f)
+        {
+            std::printf ("FALLA: el objetivo no sigue a la referencia\n");
+            return 1;
+        }
+        pump (300);
+    }
+
     // una captura por pestaña de módulo
     int tab = 0;
     for (auto* c : ed->getChildren())

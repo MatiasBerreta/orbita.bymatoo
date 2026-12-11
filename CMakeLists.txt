@@ -54,7 +54,8 @@ target_compile_definitions(ApogeoByMatoo PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0)
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_USE_MP3AUDIOFORMAT=1)
 
 target_link_libraries(ApogeoByMatoo
     PRIVATE
@@ -73,7 +74,7 @@ if(ORB_BUILD_TESTS)
     juce_add_console_app(UISnapshot PRODUCT_NAME "UISnapshot")
     target_sources(UISnapshot PRIVATE Tests/UISnapshot.cpp
                    Source/Apogeo/PluginProcessor.cpp Source/Apogeo/PluginEditor.cpp)
-    target_compile_definitions(UISnapshot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+    target_compile_definitions(UISnapshot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1
         JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="APOGEO.BYMATOO" JucePlugin_VersionString="0.1.0")
     target_link_libraries(UISnapshot PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 endif()

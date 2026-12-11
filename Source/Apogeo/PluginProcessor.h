@@ -23,7 +23,7 @@ struct Target
 };
 
 // Objetivos de loudness integrado. Techo de true peak: parámetro aparte (por defecto -1 dBTP).
-inline const std::array<Target, 9> kTargets { {
+inline const std::array<Target, 10> kTargets { {
     { "Club / Psytrance (-7 LUFS)", -7.0f },
     { "Club fuerte (-6 LUFS)", -6.0f },
     { "Club suave (-8 LUFS)", -8.0f },
@@ -33,6 +33,7 @@ inline const std::array<Target, 9> kTargets { {
     { "YouTube (-14 LUFS)", -14.0f },
     { "SoundCloud (-9 LUFS)", -9.0f },
     { "Beatport (-8 LUFS)", -8.0f },
+    { "Igual a la referencia", -9.0f },   // usa el loudness del tema de referencia cargado
 } };
 
 constexpr int kScopeFifoSize = 1 << 15;
@@ -43,7 +44,7 @@ class ApogeoProcessor : public juce::AudioProcessor, private juce::Timer
 {
 public:
     ApogeoProcessor();
-    ~ApogeoProcessor() override { stopTimer(); }
+    ~ApogeoProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
@@ -122,7 +123,42 @@ public:
     bool canUndoAnalysis() const { return preAnalysis.isValid(); }
     int getStyle() const;
 
+    // Referencia: tema comercial para comparar e igualar
+    struct ReferenceTrack
+    {
+        juce::String name;
+        double sampleRate = 44100.0;
+        std::vector<juce::int16> l, r;
+        float lufs = -100.0f, lra = 0.0f, truePeak = -100.0f, sideRatio = 0.0f;
+        std::array<float, orbita::kThirdBands> spectrum {};
+        int length() const { return (int) l.size(); }
+    };
+    static std::unique_ptr<ReferenceTrack> analyseReference (const juce::AudioBuffer<float>& audio, double sampleRate, const juce::String& name);
+    void loadReferenceFile (const juce::File& f);           // decodifica y analiza en otro hilo
+    void installReference (std::unique_ptr<ReferenceTrack> r);
+    const ReferenceTrack* getReference() const { return reference.get(); }
+    std::atomic<bool> refListen { false }, refLoading { false };
+    juce::String refError;
+    std::atomic<float> refGainDb { 0.0f };
+    bool matchTone();
+    bool matchWidth();
+    bool matchDynamics();
+    void matchLoudness();
+    void matchAll();
+
 private:
+    std::unique_ptr<ReferenceTrack> reference;                // dueño (hilo de mensajes)
+    std::atomic<ReferenceTrack*> refAudio { nullptr };        // lo que lee el hilo de audio
+    std::vector<std::unique_ptr<ReferenceTrack>> retired;
+    std::atomic<int> blockCounter { 0 };
+    int retiredAtBlock = 0;
+    double retiredAtMs = 0.0;
+    juce::LinearSmoothedValue<float> refMix;
+    juce::int64 refPos = 0;
+    juce::ThreadPool loader { 1 };
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
+    void referenceTimer();
+    void renderReference (juce::AudioBuffer<float>& buffer, int numCh, juce::int64 hostPos, bool playing);
     juce::ValueTree preAnalysis;
     void analysisStep();
     void detectProblems();

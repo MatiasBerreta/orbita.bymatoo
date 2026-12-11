@@ -62,6 +62,7 @@ void ApogeoProcessor::timerCallback()
     autoLoudnessStep();
     updateLinearPhase();
     analysisStep();
+    referenceTimer();
 
     const bool autoOn = inAuto->load() > 0.5f;
     if (autoOn && ! lastAuto)
@@ -418,6 +419,8 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dynamics.prepare (sampleRate);
     stereo.prepare (sampleRate);
     analyzer.prepare (sampleRate);
+    refMix.reset (sampleRate, 0.05);
+    refMix.setCurrentAndTargetValue (refListen.load() ? 1.0f : 0.0f);
 
     // saturación (x4 propio)
     satOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
@@ -452,6 +455,9 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 float ApogeoProcessor::getTargetLufs() const
 {
     const int i = juce::jlimit (0, (int) apogeo::kTargets.size() - 1, (int) std::lround (targetParam->load()));
+    if (i == (int) apogeo::kTargets.size() - 1)   // igual a la referencia
+        if (auto* r = refAudio.load())
+            return juce::jlimit (-20.0f, -4.0f, r->lufs);
     return apogeo::kTargets[(size_t) i].lufs;
 }
 
@@ -481,10 +487,18 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         inTruePeak.reset();
     }
 
+    juce::int64 hostPos = -1;
+    bool playing = false;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
+        {
             if (auto bpm = pos->getBpm())
                 hostBpm.store (*bpm);
+            if (auto t = pos->getTimeInSamples())
+                hostPos = *t;
+            playing = pos->getIsPlaying();
+        }
+    blockCounter.fetch_add (1, std::memory_order_relaxed);
 
     const float* chans[2] { buffer.getReadPointer (0), buffer.getReadPointer (numCh > 1 ? 1 : 0) };
 
@@ -556,6 +570,9 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         if (pk > blockPeak[(size_t) ch].load())
             blockPeak[(size_t) ch].store (pk);
     }
+
+    // referencia: A/B igualado en loudness (después de medir: los medidores siguen mostrando el master)
+    renderReference (buffer, numCh, hostPos, playing);
 
     // espectro / goniómetro
     int start1, size1, start2, size2;
@@ -1112,4 +1129,250 @@ void ApogeoProcessor::applyMaster()
     setParam ("release", st.limiterRelease);
     setParam ("loud_auto", 1.0f);
     requestMeterReset();
+}
+
+//==============================================================================
+// Referencia
+//==============================================================================
+ApogeoProcessor::~ApogeoProcessor()
+{
+    stopTimer();
+    alive->store (false);
+    loader.removeAllJobs (true, 10000);
+}
+
+std::unique_ptr<ApogeoProcessor::ReferenceTrack> ApogeoProcessor::analyseReference (const juce::AudioBuffer<float>& audio,
+                                                                                   double sampleRate, const juce::String& name)
+{
+    auto ref = std::make_unique<ReferenceTrack>();
+    ref->name = name;
+    ref->sampleRate = sampleRate;
+    const int n = audio.getNumSamples();
+    const float* l = audio.getReadPointer (0);
+    const float* r = audio.getReadPointer (audio.getNumChannels() > 1 ? 1 : 0);
+
+    ref->l.resize ((size_t) n);
+    ref->r.resize ((size_t) n);
+    for (int i = 0; i < n; ++i)
+    {
+        ref->l[(size_t) i] = (juce::int16) juce::jlimit (-32767, 32767, (int) std::lround (l[i] * 32767.0f));
+        ref->r[(size_t) i] = (juce::int16) juce::jlimit (-32767, 32767, (int) std::lround (r[i] * 32767.0f));
+    }
+
+    orbita::LoudnessMeter lm;
+    lm.prepare (sampleRate);
+    orbita::TruePeakMeter tp;
+    tp.reset();
+    auto an = std::make_unique<orbita::TrackAnalyzer>();
+    an->prepare (sampleRate);
+    an->enabled.store (true);
+    for (int start = 0; start < n; start += 4096)
+    {
+        const int len = juce::jmin (4096, n - start);
+        const float* ch[2] { l + start, r + start };
+        lm.process (ch, 2, len);
+        tp.process (ch, 2, len);
+        an->push (ch[0], ch[1], len);
+        an->pull();
+    }
+    const auto res = an->compute();
+    ref->lufs = lm.integrated.load();
+    ref->lra = lm.lra.load();
+    ref->truePeak = tp.truePeakDb();
+    ref->sideRatio = res.sideRatio;
+    ref->spectrum = res.loudSpectrum;
+    return ref;
+}
+
+void ApogeoProcessor::loadReferenceFile (const juce::File& f)
+{
+    if (refLoading.exchange (true))
+        return;
+    refError = {};
+    auto flag = alive;
+    loader.addJob ([this, f, flag]
+    {
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (f));
+        std::unique_ptr<ReferenceTrack> ref;
+        juce::String err;
+        if (reader == nullptr)
+            err = juce::String::fromUTF8 ("No pude abrir el archivo (us\xc3\xa1 WAV, AIFF, FLAC, MP3 u OGG)");
+        else
+        {
+            const auto maxLen = (juce::int64) (reader->sampleRate * 60.0 * 8.0);   // hasta 8 minutos
+            const int len = (int) juce::jmin (reader->lengthInSamples, maxLen);
+            juce::AudioBuffer<float> buf (2, juce::jmax (1, len));
+            buf.clear();
+            reader->read (&buf, 0, len, 0, true, true);
+            if (len < (int) (reader->sampleRate * 10.0))
+                err = juce::String::fromUTF8 ("La referencia es muy corta (m\xc3\xadnimo 10 s)");
+            else
+                ref = analyseReference (buf, reader->sampleRate, f.getFileNameWithoutExtension());
+        }
+        auto* raw = ref.release();
+        juce::MessageManager::callAsync ([this, flag, raw, err]
+        {
+            std::unique_ptr<ReferenceTrack> owned (raw);
+            if (! flag->load())
+                return;
+            refLoading.store (false);
+            refError = err;
+            if (owned != nullptr)
+                installReference (std::move (owned));
+        });
+    });
+}
+
+void ApogeoProcessor::installReference (std::unique_ptr<ReferenceTrack> r)
+{
+    refAudio.store (r.get());
+    if (reference != nullptr)
+        retired.push_back (std::move (reference));
+    retiredAtBlock = blockCounter.load();
+    retiredAtMs = juce::Time::getMillisecondCounterHiRes();
+    reference = std::move (r);
+    refError = {};
+}
+
+void ApogeoProcessor::referenceTimer()
+{
+    // libera referencias viejas cuando el audio ya no puede estar leyéndolas
+    if (! retired.empty())
+    {
+        const bool blocksPassed = blockCounter.load() - retiredAtBlock >= 2;
+        const bool stalled = juce::Time::getMillisecondCounterHiRes() - retiredAtMs > 2000.0;
+        if (blocksPassed || stalled)
+            retired.clear();
+    }
+    // ganancia para escuchar la referencia al mismo loudness que el master
+    if (auto* r = reference.get())
+    {
+        float master = loudness.integrated.load();
+        if (master < -60.0f) master = loudness.shortTerm.load();
+        refGainDb.store (master > -60.0f ? juce::jlimit (-24.0f, 24.0f, master - r->lufs) : 0.0f);
+    }
+}
+
+void ApogeoProcessor::renderReference (juce::AudioBuffer<float>& buffer, int numCh, juce::int64 hostPos, bool playing)
+{
+    auto* ref = refAudio.load();
+    refMix.setTargetValue (refListen.load() && ref != nullptr ? 1.0f : 0.0f);
+    if (! refMix.isSmoothing() && refMix.getCurrentValue() <= 0.0f)
+        return;
+    const int n = buffer.getNumSamples();
+    if (ref == nullptr || ref->length() == 0)
+    {
+        for (int ch = 0; ch < numCh; ++ch)
+            buffer.applyGainRamp (ch, 0, n, 1.0f - refMix.getCurrentValue(), 1.0f - refMix.getTargetValue());
+        refMix.skip (n);
+        return;
+    }
+
+    // sigue la posición de Ableton (en loop sobre la referencia); si no hay posición, avanza sola
+    const double ratio = ref->sampleRate / juce::jmax (1.0, currentSampleRate.load());
+    if (hostPos >= 0 && playing)
+        refPos = hostPos;
+    const float g = juce::Decibels::decibelsToGain (refGainDb.load()) / 32767.0f;
+    const double len = (double) ref->length();
+    float* out[2] { buffer.getWritePointer (0), buffer.getWritePointer (numCh > 1 ? 1 : 0) };
+    for (int i = 0; i < n; ++i)
+    {
+        const double p = std::fmod ((double) (refPos + i) * ratio, len - 1.0);
+        const int i0 = (int) p;
+        const float fr = (float) (p - i0);
+        const float rl = (ref->l[(size_t) i0] + fr * (ref->l[(size_t) i0 + 1] - ref->l[(size_t) i0])) * g;
+        const float rr = (ref->r[(size_t) i0] + fr * (ref->r[(size_t) i0 + 1] - ref->r[(size_t) i0])) * g;
+        const float m = refMix.getNextValue();
+        out[0][i] += m * (rl - out[0][i]);
+        if (numCh > 1)
+            out[1][i] += m * (rr - out[1][i]);
+    }
+    if (playing || hostPos < 0)
+        refPos += n;
+}
+
+namespace
+{
+    // diferencia promedio (mezcla - referencia) en una región
+    float refRegion (const orbita::TrackAnalyzer::Result& mix, const ApogeoProcessor::ReferenceTrack& ref, double lo, double hi)
+    {
+        double s = 0.0; int c = 0;
+        for (int b = 0; b < orbita::kThirdBands; ++b)
+        {
+            const double f = orbita::thirdCentre (b);
+            if (f >= lo && f <= hi) { s += mix.loudSpectrum[(size_t) b] - ref.spectrum[(size_t) b]; ++c; }
+        }
+        return c > 0 ? (float) (s / c) : 0.0f;
+    }
+}
+
+// Las igualaciones usan el análisis de la mezcla (hay que analizar primero) y no tocan lo demás.
+bool ApogeoProcessor::matchTone()
+{
+    auto* ref = reference.get();
+    if (ref == nullptr || ! analysis.valid)
+        return false;
+    setParam ("eq_on", 1.0f);
+    const struct { float freq, q; double lo, hi; } bands[6] {
+        { 80.0f, 0.7f, 20, 110 }, { 220.0f, 1.0f, 160, 320 }, { 450.0f, 1.0f, 320, 640 },
+        { 2500.0f, 0.9f, 1800, 3600 }, { 5000.0f, 1.0f, 4000, 7000 }, { 11000.0f, 0.7f, 8000, 18000 } };
+    for (int b = 0; b < 6; ++b)
+    {
+        const float g = juce::jlimit (-5.0f, 4.0f, -0.7f * refRegion (analysis, *ref, bands[b].lo, bands[b].hi));
+        const bool on = std::abs (g) >= 0.5f;
+        setParam (bandParam (b, "on"), on ? 1.0f : 0.0f);
+        setParam (bandParam (b, "freq"), bands[b].freq);
+        setParam (bandParam (b, "q"), bands[b].q);
+        setParam (bandParam (b, "gain"), on ? std::round (g * 10.0f) / 10.0f : 0.0f);
+        setParam (bandParam (b, "dyn"), 0.0f);
+    }
+    return true;
+}
+
+bool ApogeoProcessor::matchWidth()
+{
+    auto* ref = reference.get();
+    if (ref == nullptr || ! analysis.valid || analysis.sideRatio < 1.0e-6f)
+        return false;
+    const float w = juce::jlimit (0.6f, 1.6f, std::sqrt (ref->sideRatio / analysis.sideRatio));
+    setParam ("st_on", 1.0f);
+    setParam ("st_w_mid", std::round (100.0f * w));
+    setParam ("st_w_high", std::round (100.0f * juce::jlimit (0.6f, 1.8f, w * 1.05f)));
+    return true;
+}
+
+bool ApogeoProcessor::matchDynamics()
+{
+    auto* ref = reference.get();
+    if (ref == nullptr || ! analysis.valid)
+        return false;
+    // la referencia más densa (PLR menor) -> más glue; más abierta -> menos
+    const float refPlr = ref->truePeak - ref->lufs;
+    const float mixPlr = inTruePeak.truePeakDb() - inLoudness.integrated.load();
+    const float wantGr = juce::jlimit (0.5f, 4.0f, 1.5f + 0.5f * (mixPlr - refPlr - 4.0f));
+    const float ratio = 2.0f;
+    setParam ("glue_on", 1.0f);
+    setParam ("glue_ratio", ratio);
+    setParam ("glue_thr", juce::jlimit (-40.0f, 0.0f, analysis.maxRmsDb - wantGr * ratio / (ratio - 1.0f)));
+    setParam ("ceiling", juce::jlimit (-3.0f, -0.3f, std::round (ref->truePeak * 10.0f) / 10.0f));
+    return true;
+}
+
+void ApogeoProcessor::matchLoudness()
+{
+    if (reference == nullptr)
+        return;
+    setParam ("target", (float) (apogeo::kTargets.size() - 1));
+    setParam ("loud_on", 1.0f);
+    setParam ("loud_auto", 1.0f);
+}
+
+void ApogeoProcessor::matchAll()
+{
+    matchTone();
+    matchWidth();
+    matchDynamics();
+    matchLoudness();
 }

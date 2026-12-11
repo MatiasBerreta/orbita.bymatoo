@@ -380,7 +380,8 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     moduleViews[5] = std::make_unique<apogeo::views::SaturationView> (proc);
     moduleViews[6] = std::make_unique<apogeo::views::StereoView> (proc);
     moduleViews[7] = std::make_unique<apogeo::views::LoudnessView> (proc);
-    const char* tabNames[] { "AN\xc3\x81LISIS", "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "SATURACI\xc3\x93N", "EST\xc3\x89REO", "LOUDNESS" };
+    moduleViews[8] = std::make_unique<apogeo::views::ReferenceView> (proc);
+    const char* tabNames[] { "AN\xc3\x81LISIS", "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "SATURACI\xc3\x93N", "EST\xc3\x89REO", "LOUDNESS", "REFERENCIA" };
 
     // EQ: puntos arrastrables sobre el espectro, sincronizados con la pestaña EQ
     auto* eqView = static_cast<apogeo::views::EqView*> (moduleViews[2].get());

@@ -777,4 +777,132 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> styleAttach;
     juce::TextButton go, undo;
 };
+
+//==============================================================================
+class ReferenceView : public ModuleView
+{
+public:
+    explicit ReferenceView (ApogeoProcessor& p) : proc (p)
+    {
+        load.setButtonText ("CARGAR");
+        load.setTooltip (utf ("Carg\xc3\xa1 un tema comercial (WAV, AIFF, FLAC, MP3, OGG) del estilo que busc\xc3\xa1s."));
+        load.onClick = [this]
+        {
+            chooser = std::make_unique<juce::FileChooser> (utf ("Eleg\xc3\xad el tema de referencia"), juce::File(),
+                                                           "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
+            chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                  [this] (const juce::FileChooser& fc)
+                                  {
+                                      if (fc.getResult().existsAsFile())
+                                          proc.loadReferenceFile (fc.getResult());
+                                  });
+        };
+        listen.setButtonText ("ESCUCHAR REF");
+        listen.setClickingTogglesState (true);
+        listen.setTooltip (utf ("A/B: escuch\xc3\xa1 la referencia al mismo loudness que tu master, siguiendo la posici\xc3\xb3n de Ableton."));
+        listen.onClick = [this] { proc.refListen.store (listen.getToggleState()); };
+
+        const char* names[] { "TONO", "ANCHO", utf8Din(), "LOUDNESS", "TODO" };
+        for (int i = 0; i < 5; ++i)
+        {
+            auto& b = match[(size_t) i];
+            b.setButtonText (utf (names[i]));
+            b.onClick = [this, i]
+            {
+                switch (i)
+                {
+                    case 0: proc.matchTone(); break;
+                    case 1: proc.matchWidth(); break;
+                    case 2: proc.matchDynamics(); break;
+                    case 3: proc.matchLoudness(); break;
+                    default: proc.matchAll(); break;
+                }
+            };
+            addAndMakeVisible (b);
+        }
+        match[0].setTooltip (utf ("Ajusta la EQ para acercar el balance tonal al de la referencia (requiere ANALIZAR antes)."));
+        match[1].setTooltip (utf ("Ajusta el ancho est\xc3\xa9reo de medios y agudos al de la referencia."));
+        match[2].setTooltip (utf ("Ajusta el glue y el techo para una densidad parecida a la referencia."));
+        match[3].setTooltip (utf ("Pone el objetivo de loudness igual al de la referencia."));
+        addAndMakeVisible (load);
+        addAndMakeVisible (listen);
+    }
+
+    void tick() override
+    {
+        const bool has = proc.getReference() != nullptr;
+        listen.setEnabled (has);
+        if (listen.getToggleState() != proc.refListen.load())
+            listen.setToggleState (proc.refListen.load(), juce::dontSendNotification);
+        for (int i = 0; i < 5; ++i)
+            match[(size_t) i].setEnabled (has && (i == 3 || proc.analysis.valid));
+        repaint();
+    }
+
+    void resized() override
+    {
+        load.setBounds (296, 12, 100, 28);
+        listen.setBounds (402, 12, 130, 28);
+        const int w[] { 58, 62, 76, 80, 50 };
+        int x = 296;
+        for (int i = 0; i < 5; ++i) { match[(size_t) i].setBounds (x, 52, w[i], 28); x += w[i] + 4; }
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const auto* ref = proc.getReference();
+        Readout r { g };
+        if (ref != nullptr)
+        {
+            r.line ("REFERENCIA", ref->name.substring (0, 22), Colours::accent2);
+            r.line ("LOUDNESS", juce::String (ref->lufs, 1) + utf (" LUFS \xc2\xb7 LRA ") + juce::String (ref->lra, 1));
+            r.line ("PLR", juce::String (ref->truePeak - ref->lufs, 1) + " dB (TP " + juce::String (ref->truePeak, 1) + ")");
+            r.line ("A/B", proc.refListen.load() ? "REF a " + signedDb (proc.refGainDb.load()) + " dB" : juce::String ("master"),
+                    proc.refListen.load() ? Colours::accent2 : Colours::text);
+        }
+        else
+            r.line ("REFERENCIA", proc.refLoading.load() ? utf ("analizando\xe2\x80\xa6") : juce::String ("ninguna"), Colours::textDim);
+
+        auto area = juce::Rectangle<float> (640.0f, 4.0f, 516.0f, 84.0f);
+        if (ref == nullptr)
+        {
+            g.setColour (proc.refError.isNotEmpty() ? Colours::danger : Colours::textDim);
+            g.setFont (font (11.5f, false));
+            g.drawFittedText (proc.refError.isNotEmpty() ? proc.refError
+                              : utf ("Carg\xc3\xa1 un tema de referencia para compararlo a igual loudness e igualar tono, ancho, "
+                                     "densidad y loudness. Para TONO/ANCHO/DIN\xc3\x81MICA primero us\xc3\xa1 ANALIZAR en la primera pesta\xc3\xb1" "a."),
+                              area.toNearestInt(), juce::Justification::topLeft, 4);
+            return;
+        }
+
+        // comparación tonal: referencia vs mezcla (tercios de octava, inclinación incluida)
+        g.setColour (Colours::panelHi);
+        g.fillRoundedRectangle (area, 6.0f);
+        auto plot = area.reduced (8.0f, 6.0f);
+        auto x = [&] (int b) { return plot.getX() + plot.getWidth() * b / (float) (orbita::kThirdBands - 1); };
+        auto y = [&] (float db) { return plot.getCentreY() - juce::jlimit (-12.0f, 12.0f, db) / 12.0f * plot.getHeight() * 0.5f; };
+        auto curve = [&] (const std::array<float, orbita::kThirdBands>& s, juce::Colour c)
+        {
+            juce::Path p;
+            for (int b = 0; b < orbita::kThirdBands; ++b)
+                if (b == 0) p.startNewSubPath (x (b), y (s[(size_t) b])); else p.lineTo (x (b), y (s[(size_t) b]));
+            g.setColour (c);
+            g.strokePath (p, juce::PathStrokeType (1.6f));
+        };
+        curve (ref->spectrum, Colours::accent2);
+        if (proc.analysis.valid) curve (proc.analysis.loudSpectrum, Colours::accent);
+        g.setFont (font (9.5f, true, 0.06f));
+        g.setColour (Colours::accent2);
+        g.drawText ("REFERENCIA", plot.removeFromTop (12.0f), juce::Justification::right);
+        g.setColour (proc.analysis.valid ? Colours::accent : Colours::textDim);
+        g.drawText (proc.analysis.valid ? juce::String ("TU MEZCLA") : utf ("TU MEZCLA: FALTA ANALIZAR"), plot.removeFromTop (12.0f), juce::Justification::right);
+    }
+
+private:
+    static const char* utf8Din() { return "DIN\xc3\x81MICA"; }
+    ApogeoProcessor& proc;
+    juce::TextButton load, listen;
+    std::array<juce::TextButton, 5> match;
+    std::unique_ptr<juce::FileChooser> chooser;
+};
 } // namespace apogeo::views
