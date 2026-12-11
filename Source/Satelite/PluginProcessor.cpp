@@ -196,8 +196,8 @@ void SateliteProcessor::setInstanceName (const juce::String& n, bool userEdited)
 void SateliteProcessor::updateTrackProperties (const TrackProperties& p)
 {
     const juce::SpinLock::ScopedLockType lk (trackLock);
-    if (p.name.has_value()) pendingTrackName = *p.name;
-    if (p.colour.has_value()) pendingTrackColour = p.colour->getARGB();
+    if (p.name.isNotEmpty()) pendingTrackName = p.name;
+    if (! p.colour.isTransparent()) pendingTrackColour = p.colour.getARGB();
     trackDirty = true;
 }
 
