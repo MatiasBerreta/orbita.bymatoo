@@ -654,4 +654,127 @@ private:
     std::unique_ptr<Toggle> onBtn, monoBtn, corrBtn;
     std::vector<std::unique_ptr<Knob>> knobs;
 };
+
+//==============================================================================
+class AnalysisView : public ModuleView
+{
+public:
+    explicit AnalysisView (ApogeoProcessor& p) : proc (p)
+    {
+        juce::StringArray styles;
+        for (auto& s : orbita::kStyles) styles.add (utf (s.name));
+        style.addItemList (styles, 1);
+        styleAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "style", style);
+        style.setTooltip (utf ("Estilo: define la curva tonal objetivo, el loudness y el car\xc3\xa1" "cter de la cadena."));
+        addAndMakeVisible (style);
+
+        go.setColour (juce::TextButton::buttonColourId, Colours::accent.withAlpha (0.85f));
+        go.setColour (juce::TextButton::textColourOffId, Colours::bg);
+        go.onClick = [this]
+        {
+            if (proc.analysisState == ApogeoProcessor::AnalysisState::listening)
+                proc.finishAnalysis();
+            else
+                proc.startAnalysis();
+            tick();
+        };
+        addAndMakeVisible (go);
+
+        undo.setButtonText ("DESHACER");
+        undo.setTooltip (utf ("Vuelve todos los par\xc3\xa1metros a como estaban antes del an\xc3\xa1lisis."));
+        undo.onClick = [this] { proc.undoAnalysis(); tick(); };
+        addAndMakeVisible (undo);
+        tick();
+    }
+
+    void tick() override
+    {
+        using S = ApogeoProcessor::AnalysisState;
+        const auto st = proc.analysisState;
+        juce::String txt = utf ("ANALIZAR Y MASTERIZAR");
+        if (st == S::listening)
+            txt = proc.analysisSeconds >= ApogeoProcessor::kAnalysisMinimum ? utf ("ESCUCHANDO \xc2\xb7 APLICAR YA")
+                                                                            : utf ("ESCUCHANDO\xe2\x80\xa6");
+        else if (st == S::done)
+            txt = utf ("VOLVER A ANALIZAR");
+        if (go.getButtonText() != txt) go.setButtonText (txt);
+        undo.setEnabled (proc.canUndoAnalysis());
+        repaint();
+    }
+
+    void resized() override
+    {
+        style.setBounds (296, 12, 236, 28);
+        go.setBounds (296, 52, 160, 28);
+        undo.setBounds (462, 52, 70, 28);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        using S = ApogeoProcessor::AnalysisState;
+        const auto st = proc.analysisState;
+        Readout r { g };
+        if (st == S::listening)
+        {
+            const double s = proc.analysisSeconds;
+            r.line ("ESTADO", juce::String (s, 0) + " de " + juce::String ((int) ApogeoProcessor::kAnalysisNeeded) + " s", Colours::accent);
+        }
+        else
+            r.line ("ESTADO", st == S::done ? juce::String ("master aplicado") : utf ("listo para analizar"),
+                    st == S::done ? Colours::good : Colours::textDim);
+        const double bpm = proc.hostBpm.load();
+        r.line ("BPM (ABLETON)", bpm > 0.0 ? juce::String (bpm, 1) : utf ("\xe2\x80\x94"));
+        if (proc.analysis.valid)
+        {
+            r.line ("SECCIONES", juce::String (proc.analysis.drops) + utf (" drops \xc2\xb7 ") + juce::String (proc.analysis.breaks) + " breaks");
+            r.line ("DROPS", juce::String (proc.analysis.dropSeconds, 0) + " s analizados");
+        }
+        else
+            r.line ("SECCIONES", utf ("\xe2\x80\x94"));
+
+        // barra de progreso o lista de problemas
+        auto area = juce::Rectangle<float> (548.0f, 6.0f, 608.0f, 80.0f);
+        if (st == S::listening)
+        {
+            g.setColour (Colours::textDim);
+            g.setFont (font (11.5f, false));
+            g.drawFittedText (utf ("Reproduc\xc3\xad el tema desde Ableton (ideal: el drop m\xc3\xa1s fuerte). Cuando llegue a 20 s se aplica solo; "
+                                   "con 8 s ya pod\xc3\xa9s tocar APLICAR YA."), area.removeFromTop (34.0f).toNearestInt(), juce::Justification::topLeft, 2);
+            auto bar = area.removeFromTop (10.0f);
+            g.setColour (Colours::panelHi);
+            g.fillRoundedRectangle (bar, 4.0f);
+            g.setColour (Colours::accent);
+            g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * (float) juce::jlimit (0.0, 1.0, proc.analysisSeconds / ApogeoProcessor::kAnalysisNeeded)), 4.0f);
+            return;
+        }
+        if (proc.problems.isEmpty())
+        {
+            g.setColour (Colours::textDim);
+            g.setFont (font (11.5f, false));
+            g.drawFittedText (utf ("Eleg\xc3\xad el estilo y toc\xc3\xa1 ANALIZAR Y MASTERIZAR: el plugin escucha el tema, detecta los problemas "
+                                   "y configura toda la cadena (EQ, din\xc3\xa1mica, saturaci\xc3\xb3n, est\xc3\xa9reo y loudness). "
+                                   "Despu\xc3\xa9s pod\xc3\xa9s ajustar cada m\xc3\xb3" "dulo a mano o DESHACER."),
+                              area.toNearestInt(), juce::Justification::topLeft, 4);
+            return;
+        }
+        g.setColour (Colours::textDim);
+        g.setFont (font (10.0f, true, 0.08f));
+        g.drawText ("DETECTADO Y CORREGIDO", area.removeFromTop (14.0f), juce::Justification::left);
+        g.setFont (font (11.0f, false));
+        for (int i = 0; i < juce::jmin (8, proc.problems.size()); ++i)
+        {
+            const auto cell = juce::Rectangle<float> (area.getX() + (i / 4) * 304.0f, area.getY() + (i % 4) * 16.0f, 300.0f, 16.0f);
+            g.setColour (Colours::warn);
+            g.fillEllipse (cell.getX(), cell.getCentreY() - 2.5f, 5.0f, 5.0f);
+            g.setColour (Colours::text);
+            g.drawText (proc.problems[i], cell.withTrimmedLeft (10.0f), juce::Justification::centredLeft, true);
+        }
+    }
+
+private:
+    ApogeoProcessor& proc;
+    juce::ComboBox style;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> styleAttach;
+    juce::TextButton go, undo;
+};
 } // namespace apogeo::views

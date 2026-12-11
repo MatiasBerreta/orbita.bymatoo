@@ -371,20 +371,21 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     addAndMakeVisible (gonio);
     addAndMakeVisible (history);
 
-    // módulos de la cadena (pestañas)
-    moduleViews[0] = std::make_unique<apogeo::views::InputView> (proc);
-    moduleViews[1] = std::make_unique<apogeo::views::EqView> (proc);
-    moduleViews[2] = std::make_unique<apogeo::views::SuppressorView> (proc);
-    moduleViews[3] = std::make_unique<apogeo::views::DynamicsView> (proc);
-    moduleViews[4] = std::make_unique<apogeo::views::SaturationView> (proc);
-    moduleViews[5] = std::make_unique<apogeo::views::StereoView> (proc);
-    moduleViews[6] = std::make_unique<apogeo::views::LoudnessView> (proc);
-    const char* tabNames[] { "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "SATURACI\xc3\x93N", "EST\xc3\x89REO", "LOUDNESS FINAL" };
+    // módulos de la cadena (pestañas); la primera es el análisis automático
+    moduleViews[0] = std::make_unique<apogeo::views::AnalysisView> (proc);
+    moduleViews[1] = std::make_unique<apogeo::views::InputView> (proc);
+    moduleViews[2] = std::make_unique<apogeo::views::EqView> (proc);
+    moduleViews[3] = std::make_unique<apogeo::views::SuppressorView> (proc);
+    moduleViews[4] = std::make_unique<apogeo::views::DynamicsView> (proc);
+    moduleViews[5] = std::make_unique<apogeo::views::SaturationView> (proc);
+    moduleViews[6] = std::make_unique<apogeo::views::StereoView> (proc);
+    moduleViews[7] = std::make_unique<apogeo::views::LoudnessView> (proc);
+    const char* tabNames[] { "AN\xc3\x81LISIS", "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "SATURACI\xc3\x93N", "EST\xc3\x89REO", "LOUDNESS" };
 
     // EQ: puntos arrastrables sobre el espectro, sincronizados con la pestaña EQ
-    auto* eqView = static_cast<apogeo::views::EqView*> (moduleViews[1].get());
+    auto* eqView = static_cast<apogeo::views::EqView*> (moduleViews[2].get());
     eqView->onSelect = [this] (int b) { spectrum.selectedNode = b; spectrum.repaint(); };
-    spectrum.onSelect = [this, eqView] (int b) { eqView->select (b); showModule (1); };
+    spectrum.onSelect = [this, eqView] (int b) { eqView->select (b); showModule (2); };
     auto bandParam = [this] (int b, const char* n) { return proc.apvts.getParameter (ApogeoProcessor::bandParam (b, n)); };
     spectrum.onDragStart = [bandParam] (int b)
     {

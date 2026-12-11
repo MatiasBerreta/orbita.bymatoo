@@ -12,6 +12,7 @@
 #include "../Source/Common/Dynamics.h"
 #include "../Source/Common/Saturation.h"
 #include "../Source/Common/Stereo.h"
+#include "../Source/Common/Analyzer.h"
 
 namespace
 {
@@ -600,6 +601,33 @@ int main()
         }
         runSt (s, 1000.0, 1.0, 0.8, oL, oR, c);
         check ("correccion de correlacion: no toca senal sana (dB)", 20.0 * std::log10 (oL), 0.0, 0.05);
+    }
+
+    // ===== Análisis =====
+    {
+        std::printf ("\n=== Analisis ===\n");
+        const double sr = 48000.0;
+        orbita::TrackAnalyzer an; an.prepare (sr); an.enabled.store (true);
+        // 60 s: fuerte / suave / fuerte / suave (ruido blanco), en bloques de 512
+        unsigned int seed = 12345;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return (float) ((seed >> 8) * (1.0 / 16777216.0) * 2.0 - 1.0); };
+        std::vector<float> l (512), r (512);
+        for (int blk = 0; blk < (int) (60.0 * sr / 512); ++blk)
+        {
+            const double t = blk * 512 / sr;
+            const float a = (int) (t / 15.0) % 2 == 0 ? 0.5f : 0.06f;
+            for (int i = 0; i < 512; ++i) { l[(size_t) i] = a * rnd(); r[(size_t) i] = l[(size_t) i]; }
+            an.push (l.data(), r.data(), 512);
+            if (blk % 64 == 0) an.pull();
+        }
+        an.pull();
+        const auto res = an.compute();
+        check ("analisis: segundos con senal", an.secondsWithSignal(), 60.0, 1.0);
+        check ("analisis: drops detectados", res.drops, 2.0, 0.0);
+        check ("analisis: breaks detectados", res.breaks, 2.0, 0.0);
+        // ruido blanco: +3 dB/oct por banda + 1,5 de inclinación = 4,5 dB/oct -> 6 octavas = 27 dB
+        check ("analisis: pendiente de ruido blanco 125 Hz - 8 kHz", res.loudSpectrum[(size_t) 29 - 6] - res.loudSpectrum[(size_t) 11], 27.0, 2.0);
+        check ("analisis: mono sin side", res.sideRatio, 0.0, 1.0e-6);
     }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;

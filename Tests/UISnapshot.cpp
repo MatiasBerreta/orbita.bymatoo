@@ -36,6 +36,7 @@ int main()
     setP ("res_on", 1.0f);
     setP ("sat_on", 1.0f); setP ("sat_drive", 6.0f);
     setP ("st_on", 1.0f); setP ("st_w_high", 130.0f);
+    proc->startAnalysis();   // "Analizar y masterizar" mientras suena el tema
 
     // empuje de +10 dB contra el limitador (techo -1 dBTP)
     if (auto* d = proc->apvts.getParameter ("drive"))
@@ -97,6 +98,9 @@ int main()
                  proc->loudness.integrated.load(), proc->loudness.shortTerm.load(), proc->loudness.lra.load(),
                  proc->truePeak.truePeakDb(), proc->correlation.value.load());
     snap (*ed, "ui_playing.png");
+    proc->finishAnalysis();
+    pump (200);
+    for (auto& p : proc->problems) std::printf ("  problema: %s\n", p.toRawUTF8());
 
     // una captura por pestaña de módulo
     int tab = 0;

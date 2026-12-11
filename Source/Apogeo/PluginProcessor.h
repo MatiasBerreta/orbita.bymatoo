@@ -12,6 +12,7 @@
 #include "../Common/Dynamics.h"
 #include "../Common/Saturation.h"
 #include "../Common/Stereo.h"
+#include "../Common/Analyzer.h"
 
 namespace apogeo
 {
@@ -107,7 +108,26 @@ public:
     // Señal para el espectro y el goniómetro (un solo lector: la UI)
     int popScope (float* l, float* r, int maxSamples);
 
+    // Análisis automático: "Analizar y masterizar" (todo en el hilo de mensajes salvo analyzer.push)
+    orbita::TrackAnalyzer analyzer;
+    enum class AnalysisState { idle, listening, done };
+    AnalysisState analysisState = AnalysisState::idle;
+    orbita::TrackAnalyzer::Result analysis;
+    juce::StringArray problems;
+    double analysisSeconds = 0.0;
+    static constexpr double kAnalysisNeeded = 20.0, kAnalysisMinimum = 8.0;
+    void startAnalysis();
+    void finishAnalysis();      // aplica con lo escuchado hasta ahora (>= kAnalysisMinimum)
+    void undoAnalysis();
+    bool canUndoAnalysis() const { return preAnalysis.isValid(); }
+    int getStyle() const;
+
 private:
+    juce::ValueTree preAnalysis;
+    void analysisStep();
+    void detectProblems();
+    void applyMaster();
+    void setParam (const juce::String& id, float value);
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
     std::atomic<float>* targetParam = nullptr;

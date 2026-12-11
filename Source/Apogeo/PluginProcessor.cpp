@@ -61,6 +61,7 @@ void ApogeoProcessor::timerCallback()
 {
     autoLoudnessStep();
     updateLinearPhase();
+    analysisStep();
 
     const bool autoOn = inAuto->load() > 0.5f;
     if (autoOn && ! lastAuto)
@@ -370,6 +371,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
     layout.add (fl ("st_high_freq", "Width High Freq", 1500.0f, 12000.0f, 1.0f, 0.5f, 4000.0f, "Hz"));
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "st_corr", 1 }, "Correlation Fix", false));
     layout.add (fl ("st_corr_min", "Correlation Min", -50.0f, 50.0f, 1.0f, 1.0f, 0.0f, "%"));
+
+    // Estilo (para "Analizar y masterizar")
+    {
+        juce::StringArray styles;
+        for (auto& s : orbita::kStyles) styles.add (s.name);
+        layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "style", 1 }, "Style", styles, 0));
+    }
     return layout;
 }
 
@@ -409,6 +417,7 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     suppressor.prepare (sampleRate);
     dynamics.prepare (sampleRate);
     stereo.prepare (sampleRate);
+    analyzer.prepare (sampleRate);
 
     // saturación (x4 propio)
     satOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
@@ -494,6 +503,7 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     // 1 · Entrada
     updateInputStage();
     inputStage.process (buffer.getArrayOfWritePointers(), numCh, n);
+    analyzer.push (buffer.getReadPointer (0), numCh > 1 ? buffer.getReadPointer (1) : nullptr, n);
 
     // EQ (correctiva / tonal / dinámica, M/S) + supresor de resonancias
     processEq (buffer, numCh);
@@ -854,4 +864,252 @@ juce::AudioProcessorEditor* ApogeoProcessor::createEditor()
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new ApogeoProcessor();
+}
+
+//==============================================================================
+// Analizar y masterizar
+//==============================================================================
+int ApogeoProcessor::getStyle() const
+{
+    return juce::jlimit (0, (int) orbita::kStyles.size() - 1, (int) std::lround (apvts.getRawParameterValue ("style")->load()));
+}
+
+void ApogeoProcessor::setParam (const juce::String& id, float value)
+{
+    if (auto* p = apvts.getParameter (id))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->convertTo0to1 (value));
+        p->endChangeGesture();
+    }
+}
+
+void ApogeoProcessor::startAnalysis()
+{
+    analyzer.enabled.store (false);
+    analyzer.clear();
+    problems.clear();
+    analysis = {};
+    analysisSeconds = 0.0;
+    analysisState = AnalysisState::listening;
+    analyzer.enabled.store (true);
+}
+
+void ApogeoProcessor::analysisStep()
+{
+    if (analysisState != AnalysisState::listening)
+        return;
+    analyzer.pull();
+    analysisSeconds = analyzer.secondsWithSignal();
+    if (analysisSeconds >= kAnalysisNeeded)
+        finishAnalysis();
+}
+
+void ApogeoProcessor::finishAnalysis()
+{
+    if (analysisState != AnalysisState::listening)
+        return;
+    analyzer.pull();
+    analysisSeconds = analyzer.secondsWithSignal();
+    if (analysisSeconds < kAnalysisMinimum)
+        return;
+    analyzer.enabled.store (false);
+    analysis = analyzer.compute();
+    if (! analysis.valid)
+    {
+        analysisState = AnalysisState::idle;
+        return;
+    }
+    preAnalysis = apvts.copyState();
+    detectProblems();
+    applyMaster();
+    analysisState = AnalysisState::done;
+}
+
+void ApogeoProcessor::undoAnalysis()
+{
+    if (! preAnalysis.isValid())
+        return;
+    apvts.replaceState (preAnalysis.createCopy());
+    preAnalysis = {};
+    analysisState = AnalysisState::idle;
+}
+
+namespace
+{
+    // diferencia promedio (medido - objetivo) entre dos frecuencias, con el objetivo normalizado igual que la medición
+    struct Tonal
+    {
+        std::array<float, orbita::kThirdBands> diff {};
+
+        Tonal (const orbita::TrackAnalyzer::Result& r, const orbita::StyleProfile& st)
+        {
+            double mean = 0.0; int c = 0;
+            std::array<double, orbita::kThirdBands> t {};
+            for (int b = 0; b < orbita::kThirdBands; ++b)
+            {
+                const double f = orbita::thirdCentre (b);
+                t[(size_t) b] = orbita::styleCurveDb (st, f);
+                if (f >= 100.0 && f <= 8000.0) { mean += t[(size_t) b]; ++c; }
+            }
+            for (int b = 0; b < orbita::kThirdBands; ++b)
+                diff[(size_t) b] = r.loudSpectrum[(size_t) b] - (float) (t[(size_t) b] - mean / c);
+        }
+
+        float region (double lo, double hi) const
+        {
+            double s = 0.0; int c = 0;
+            for (int b = 0; b < orbita::kThirdBands; ++b)
+            {
+                const double f = orbita::thirdCentre (b);
+                if (f >= lo && f <= hi) { s += diff[(size_t) b]; ++c; }
+            }
+            return c > 0 ? (float) (s / c) : 0.0f;
+        }
+    };
+
+    juce::String dbTxt (float v) { return (v >= 0 ? "+" : "") + juce::String (v, 1) + " dB"; }
+}
+
+void ApogeoProcessor::detectProblems()
+{
+    problems.clear();
+    const auto& st = orbita::kStyles[(size_t) getStyle()];
+    const Tonal t (analysis, st);
+    const auto u = [] (const char* s) { return juce::String::fromUTF8 (s); };
+
+    const struct { double lo, hi; const char* more; const char* less; } regions[] {
+        { 25, 60, "Sub muy cargado", "Falta sub" },
+        { 70, 160, "Graves de m\xc3\xa1s", "Faltan graves" },
+        { 200, 500, "Barro en medios-graves (200-500 Hz)", "Medios-graves flacos" },
+        { 800, 2000, "Medios al frente (nasal)", "Medios hundidos" },
+        { 2500, 5000, "Presencia dura (2,5-5 kHz)", "Falta presencia" },
+        { 8000, 16000, "Agudos filosos / sibilancia", "Falta aire (8-16 kHz)" } };
+    for (auto& r : regions)
+    {
+        const float d = t.region (r.lo, r.hi);
+        if (d > 2.5f) problems.add (u (r.more) + " (" + dbTxt (d) + u (" vs estilo)"));
+        else if (d < -2.5f) problems.add (u (r.less) + " (" + dbTxt (d) + u (" vs estilo)"));
+    }
+
+    // resonancias: un tercio que sobresale de sus vecinos
+    for (int b = 2; b < orbita::kThirdBands - 2; ++b)
+    {
+        const double f = orbita::thirdCentre (b);
+        if (f < 250.0 || f > 8000.0) continue;
+        const auto& s = analysis.loudSpectrum;
+        const float nb = 0.25f * (s[(size_t) b - 2] + s[(size_t) b - 1] + s[(size_t) b + 1] + s[(size_t) b + 2]);
+        if (s[(size_t) b] - nb > 3.0f)
+        {
+            problems.add (u ("Resonancia cerca de ") + (f >= 1000.0 ? juce::String (f / 1000.0, 1) + " kHz" : juce::String ((int) f) + " Hz"));
+            break;
+        }
+    }
+
+    const float plr = inTruePeak.truePeakDb() - inLoudness.integrated.load();
+    if (inLoudness.integrated.load() > -60.0f && plr < 7.0f)
+        problems.add (u ("La mezcla ya viene muy comprimida (PLR ") + juce::String (plr, 1) + u (" dB): el master va a empujar poco"));
+    if (inTruePeak.samplePeakDb() > -0.1f)
+        problems.add (u ("La mezcla llega clipeando (pico ") + juce::String (inTruePeak.samplePeakDb(), 1) + u (" dBFS): baj\xc3\xa1 el master de la mezcla"));
+    if (inLoudness.integrated.load() > -60.0f && inLoudness.integrated.load() < -28.0f)
+        problems.add (u ("Mezcla muy baja (") + juce::String (inLoudness.integrated.load(), 1) + u (" LUFS): se corrige con la ganancia de entrada"));
+    if (analysis.sideRatio > 0.6f)
+        problems.add (u ("Imagen muy ancha: riesgo de perder cosas en mono"));
+    if (stereo.lowCorrelation.load() < 0.5f)
+        problems.add (u ("Graves con mucho side o fase dudosa: se ponen en mono"));
+    if (std::abs (dcOffset[0].load()) > 0.002f || std::abs (dcOffset[1].load()) > 0.002f)
+        problems.add (u ("DC en la mezcla: se quita en la entrada"));
+    if (problems.isEmpty())
+        problems.add (u ("Sin problemas grandes: el master va a ser liviano"));
+}
+
+void ApogeoProcessor::applyMaster()
+{
+    const auto& st = orbita::kStyles[(size_t) getStyle()];
+    const Tonal t (analysis, st);
+
+    // Entrada: sin DC, subsónico suave; si la mezcla viene muy baja, se sube
+    setParam ("dc_on", 1.0f);
+    setParam ("sub_on", 1.0f);
+    setParam ("sub_freq", 20.0f);
+    const float integ = inLoudness.integrated.load();
+    if (integ > -60.0f && integ < -24.0f)
+        setParam ("in_gain", juce::jlimit (0.0f, 18.0f, -18.0f - integ));
+
+    // EQ tonal: corrige hacia la curva del estilo, al 60 % y con límites chicos (respeta la mezcla)
+    setParam ("eq_on", 1.0f);
+    setParam ("eq_phase", 0.0f);
+    const struct { float freq, q; double lo, hi; } bands[6] {
+        { 80.0f, 0.7f, 20, 110 }, { 220.0f, 1.0f, 160, 320 }, { 450.0f, 1.0f, 320, 640 },
+        { 2500.0f, 0.9f, 1800, 3600 }, { 5000.0f, 1.0f, 4000, 7000 }, { 11000.0f, 0.7f, 8000, 18000 } };
+    for (int b = 0; b < 6; ++b)
+    {
+        const float d = t.region (bands[b].lo, bands[b].hi);
+        const float g = juce::jlimit (-4.0f, 3.0f, -0.6f * d);
+        const bool on = std::abs (g) >= 0.5f;
+        setParam (bandParam (b, "on"), on ? 1.0f : 0.0f);
+        setParam (bandParam (b, "freq"), bands[b].freq);
+        setParam (bandParam (b, "q"), bands[b].q);
+        setParam (bandParam (b, "gain"), on ? std::round (g * 10.0f) / 10.0f : 0.0f);
+        setParam (bandParam (b, "mode"), 0.0f);
+        setParam (bandParam (b, "dyn"), 0.0f);
+    }
+
+    // Supresor solo si se detectó una resonancia
+    const bool res = problems.joinIntoString ("|").contains ("Resonancia");
+    setParam ("res_on", res ? 1.0f : 0.0f);
+    setParam ("res_depth", 3.0f);
+    setParam ("res_thr", 6.0f);
+
+    // Dinámica: glue suave calibrado al nivel de los drops; de-esser si hay agudos filosos
+    const float level = analysis.maxRmsDb;   // nivel (pico de seno equivalente) de las partes fuertes
+    const float ratio = st.glueRatio;
+    setParam ("glue_on", 1.0f);
+    setParam ("glue_ratio", ratio);
+    setParam ("glue_thr", juce::jlimit (-40.0f, 0.0f, level - st.glueGr * ratio / (ratio - 1.0f)));
+    setParam ("glue_att", 30.0f);
+    setParam ("glue_rel", 250.0f);
+    setParam ("glue_gain", 0.0f);
+    setParam ("anti_pump", 1.0f);
+    setParam ("dyn_mix", 100.0f);
+    setParam ("mb_on", 0.0f);
+    setParam ("tr_on", 0.0f);
+    const bool harsh = t.region (6000, 12000) > 2.0f;
+    setParam ("ds_on", harsh ? 1.0f : 0.0f);
+    setParam ("ds_freq", 7000.0f);
+    setParam ("ds_thr", juce::jlimit (-50.0f, 0.0f, level - 16.0f));
+    setParam ("ds_range", 3.0f);
+
+    // Saturación del estilo; si falta aire, un poco de exciter
+    setParam ("sat_on", 1.0f);
+    setParam ("sat_mode", (float) st.satMode);
+    setParam ("sat_drive", st.satDrive);
+    setParam ("sat_low", 50.0f);
+    setParam ("sat_mid", 100.0f);
+    setParam ("sat_high", 70.0f);
+    setParam ("sat_excite", t.region (8000, 16000) < -2.0f ? 25.0f : 0.0f);
+    setParam ("sat_sub", 0.0f);
+    setParam ("sat_mix", 100.0f);
+    setParam ("sat_out", 0.0f);
+
+    // Estéreo: graves mono, agudos del estilo; si la imagen es muy ancha, se cuida la mono
+    setParam ("st_on", 1.0f);
+    setParam ("st_mono", 1.0f);
+    setParam ("st_mono_freq", st.monoFreq);
+    setParam ("st_w_low", 100.0f);
+    setParam ("st_w_mid", analysis.sideRatio > 0.6f ? 90.0f : 100.0f);
+    setParam ("st_w_high", analysis.sideRatio > 0.6f ? 100.0f : st.widthHigh);
+    setParam ("st_corr", analysis.sideRatio > 0.6f ? 1.0f : 0.0f);
+    setParam ("st_corr_min", 0.0f);
+
+    // Loudness final: objetivo del estilo con auto loudness
+    setParam ("target", (float) st.targetIndex);
+    setParam ("ceiling", -1.0f);
+    setParam ("loud_on", 1.0f);
+    setParam ("clip_on", 1.0f);
+    setParam ("clip_mode", 0.0f);
+    setParam ("clip_thr", 1.5f);
+    setParam ("release", st.limiterRelease);
+    setParam ("loud_auto", 1.0f);
+    requestMeterReset();
 }
