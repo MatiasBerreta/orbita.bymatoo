@@ -13,6 +13,7 @@
 #include "../Source/Common/Saturation.h"
 #include "../Source/Common/Stereo.h"
 #include "../Source/Common/Analyzer.h"
+#include "../Source/Common/Output.h"
 
 namespace
 {
@@ -628,6 +629,73 @@ int main()
         // ruido blanco: +3 dB/oct por banda + 1,5 de inclinación = 4,5 dB/oct -> 6 octavas = 27 dB
         check ("analisis: pendiente de ruido blanco 125 Hz - 8 kHz", res.loudSpectrum[(size_t) 29 - 6] - res.loudSpectrum[(size_t) 11], 27.0, 2.0);
         check ("analisis: mono sin side", res.sideRatio, 0.0, 1.0e-6);
+    }
+
+    // ===== Salida y monitoreo =====
+    {
+        std::printf ("\n=== Salida ===\n");
+        const double sr = 48000.0;
+        const int n = 2 * (int) sr;
+        // dither 16 bit sobre silencio: todo múltiplo del LSB, ruido de ~-96 dBFS
+        auto runDither = [&] (bool shaping, double& rmsDb, double& lowDb, bool& onGrid)
+        {
+            orbita::Dither d;
+            std::vector<float> l ((size_t) n, 0.0f), r ((size_t) n, 0.0f);
+            float* ch[2] { l.data(), r.data() };
+            d.process (ch, 2, n, 16, shaping);
+            const double lsb = 1.0 / 32768.0;
+            double e = 0.0, lp = 0.0, el = 0.0;
+            onGrid = true;
+            const double a = 1.0 - std::exp (-2.0 * pi * 500.0 / sr);
+            for (int i = 0; i < n; ++i)
+            {
+                const double x = l[(size_t) i];
+                e += x * x;
+                lp += a * (x - lp);
+                el += lp * lp;
+                const double k = x / lsb;
+                if (std::fabs (k - std::round (k)) > 1.0e-3) onGrid = false;
+            }
+            rmsDb = 10.0 * std::log10 (e / n);
+            lowDb = 10.0 * std::log10 (el / n + 1.0e-30);
+        };
+        double rms, low, rmsS, lowS;
+        bool grid, gridS;
+        runDither (false, rms, low, grid);
+        runDither (true, rmsS, lowS, gridS);
+        std::printf ("       (dither: %.1f dBFS, graves %.1f | shaping: %.1f dBFS, graves %.1f)\n", rms, low, rmsS, lowS);
+        check ("dither 16 bit: valores en la grilla del LSB", grid && gridS ? 1.0 : 0.0, 1.0, 0.0);
+        check ("dither 16 bit TPDF: nivel de ruido (dBFS)", rms, -96.3, 1.0);
+        check ("noise shaping: menos ruido en graves (> 10 dB)", low - lowS > 10.0 ? 1.0 : 0.0, 1.0, 0.0);
+
+        // monitoreo
+        auto runMon = [&] (int mode, int solo, int sim, int codec, double hz, double a, double b, double& oL, double& oR)
+        {
+            orbita::Monitor m; m.prepare (sr);
+            std::vector<float> l ((size_t) n), r ((size_t) n);
+            for (int i = 0; i < n; ++i)
+            {
+                const double x = std::sin (2.0 * pi * hz * i / sr);
+                l[(size_t) i] = (float) (a * x); r[(size_t) i] = (float) (b * x);
+            }
+            m.process (l.data(), r.data(), n, mode, solo, sim, codec);
+            double el = 0, er = 0;
+            for (int i = n / 2; i < n; ++i) { el += (double) l[(size_t) i] * l[(size_t) i]; er += (double) r[(size_t) i] * r[(size_t) i]; }
+            oL = std::sqrt (4.0 * el / n); oR = std::sqrt (4.0 * er / n);
+        };
+        double oL, oR;
+        runMon (orbita::Monitor::side, 0, 0, 0, 1000.0, 0.5, 0.5, oL, oR);
+        check ("monitor side: senal mono desaparece", oL < 1.0e-6 ? 1.0 : 0.0, 1.0, 0.0);
+        runMon (orbita::Monitor::mono, 0, 0, 0, 1000.0, 1.0, 0.0, oL, oR);
+        check ("monitor mono: L sola -> -6 dB en ambos", 20.0 * std::log10 (oR), -6.02, 0.05);
+        runMon (0, orbita::Monitor::lows, 0, 0, 5000.0, 0.5, 0.5, oL, oR);
+        check ("solo graves: 5 kHz eliminado (< -40 dB)", 20.0 * std::log10 (oL / 0.5 + 1.0e-9) < -40.0 ? 1.0 : 0.0, 1.0, 0.0);
+        runMon (0, 0, orbita::Monitor::phone, 0, 80.0, 0.5, 0.5, oL, oR);
+        check ("simulador celular: 80 Hz casi inaudible (< -25 dB)", 20.0 * std::log10 (oL / 0.5 + 1.0e-9) < -25.0 ? 1.0 : 0.0, 1.0, 0.0);
+        runMon (0, 0, 0, orbita::Monitor::mp3, 18000.0, 0.5, 0.5, oL, oR);
+        check ("codec MP3 simulado: corta 18 kHz (< -6 dB)", 20.0 * std::log10 (oL / 0.5 + 1.0e-9) < -6.0 ? 1.0 : 0.0, 1.0, 0.0);
+        runMon (0, 0, 0, orbita::Monitor::mp3, 1000.0, 0.5, 0.5, oL, oR);
+        check ("codec MP3 simulado: 1 kHz intacto (dB)", 20.0 * std::log10 (oL / 0.5), 0.0, 0.1);
     }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;

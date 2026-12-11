@@ -5,7 +5,7 @@ ApogeoProcessor::ApogeoProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts (*this, nullptr, "APOGEO", createLayout())
+      apvts (*this, &undoManager, "APOGEO", createLayout())
 {
     targetParam = apvts.getRawParameterValue ("target");
     ceilingParam = apvts.getRawParameterValue ("ceiling");
@@ -379,6 +379,31 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
         for (auto& s : orbita::kStyles) styles.add (s.name);
         layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "style", 1 }, "Style", styles, 0));
     }
+
+    // Orden de la cadena, monitoreo (solo escucha) y salida
+    {
+        auto u = [] (const char* s) { return juce::String::fromUTF8 (s); };
+        auto choice = [&] (const char* id, const char* name, juce::StringArray items, int def)
+        {
+            layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { id, 1 }, name, items, def));
+        };
+        choice ("chain_order", "Chain Order", { u ("EQ \xe2\x80\xba Din\xc3\xa1mica \xe2\x80\xba Saturaci\xc3\xb3n \xe2\x80\xba Est\xc3\xa9reo"),
+                                                 u ("Din\xc3\xa1mica \xe2\x80\xba EQ \xe2\x80\xba Saturaci\xc3\xb3n \xe2\x80\xba Est\xc3\xa9reo"),
+                                                 u ("EQ \xe2\x80\xba Saturaci\xc3\xb3n \xe2\x80\xba Din\xc3\xa1mica \xe2\x80\xba Est\xc3\xa9reo"),
+                                                 u ("Saturaci\xc3\xb3n \xe2\x80\xba EQ \xe2\x80\xba Din\xc3\xa1mica \xe2\x80\xba Est\xc3\xa9reo") }, 0);
+        choice ("mon_mode", "Listen Mode", { u ("Escucha: est\xc3\xa9reo"), "Escucha: mono", "Escucha: mid", "Escucha: side",
+                                             "Escucha: solo L", "Escucha: solo R" }, 0);
+        choice ("mon_solo", "Band Solo", { "Banda: todas", "Banda: graves", "Banda: medios", "Banda: agudos" }, 0);
+        choice ("mon_delta", "Delta", { "Delta: apagado", "Delta: EQ", u ("Delta: din\xc3\xa1mica"), u ("Delta: saturaci\xc3\xb3n"),
+                                        u ("Delta: est\xc3\xa9reo"), "Delta: loudness" }, 0);
+        choice ("mon_sim", "Playback Sim", { "Sistema: estudio", "Sistema: club", "Sistema: auto", "Sistema: celular",
+                                             "Sistema: laptop", "Sistema: auriculares" }, 0);
+        choice ("mon_codec", "Codec Preview", { u ("C\xc3\xb3" "dec: ninguno"), u ("C\xc3\xb3" "dec: MP3 128 (simulado)"),
+                                                u ("C\xc3\xb3" "dec: AAC 256 (simulado)") }, 0);
+        layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "mon_bypass", 1 }, "Matched Bypass", false));
+        choice ("dither", "Dither", { "Dither: apagado", "Dither: 24 bit", "Dither: 16 bit" }, 0);
+        layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "dither_shape", 1 }, "Noise Shaping", true));
+    }
     return layout;
 }
 
@@ -419,6 +444,18 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dynamics.prepare (sampleRate);
     stereo.prepare (sampleRate);
     analyzer.prepare (sampleRate);
+    monitor.prepare (sampleRate);
+    dither.reset();
+    codecPeak.reset();
+    bypassRing.setSize (2, kRing, false, true, true);
+    deltaRing.setSize (2, kRing, false, true, true);
+    deltaOut.setSize (2, juce::jmax (8192, samplesPerBlock), false, true, true);
+    bypassRing.clear();
+    deltaRing.clear();
+    deltaOut.clear();
+    bypassPos = deltaPos = 0;
+    bypassGain.reset (sampleRate, 0.2);
+    bypassGain.setCurrentAndTargetValue (1.0f);
     refMix.reset (sampleRate, 0.05);
     refMix.setCurrentAndTargetValue (refListen.load() ? 1.0f : 0.0f);
 
@@ -505,6 +542,12 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     // medición de la entrada cruda (DC offset incluido)
     inLoudness.process (chans, numCh, n);
     inTruePeak.process (chans, numCh, n);
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        float* ring = bypassRing.getWritePointer (ch);
+        for (int i = 0; i < n; ++i) ring[(bypassPos + i) & (kRing - 1)] = chans[ch][i];
+    }
+    if (dspResetRequested.exchange (false)) resetDsp();
     for (int ch = 0; ch < numCh; ++ch)
     {
         double dc = dcState[(size_t) ch];
@@ -519,42 +562,45 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     inputStage.process (buffer.getArrayOfWritePointers(), numCh, n);
     analyzer.push (buffer.getReadPointer (0), numCh > 1 ? buffer.getReadPointer (1) : nullptr, n);
 
-    // EQ (correctiva / tonal / dinámica, M/S) + supresor de resonancias
-    processEq (buffer, numCh);
-
-    // Dinámica
+    // Cadena: EQ (+ supresor), dinámica, saturación y estéreo en el orden elegido; loudness siempre al final.
+    // "Delta" guarda la diferencia (salida - entrada alineada) del módulo elegido para escucharla.
     {
-        orbita::DynamicsSettings ds;
-        readDynamics (ds);
-        dynamics.setSettings (ds);
-        dynamics.process (buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : buffer.getWritePointer (0), n);
-    }
-
-    processSaturation (buffer, numCh);
-
-    // Estéreo (latencia 0). Apagado corre en neutro (100 %, sin mono) para que prender/apagar
-    // no produzca saltos de fase; los anchos se suavizan dentro del imager.
-    if (numCh > 1)
-    {
-        auto v = [this] (const char* id) { return apvts.getRawParameterValue (id)->load(); };
-        orbita::StereoSettings ss;
-        ss.lowSplit = v ("st_mono_freq");
-        ss.highSplit = v ("st_high_freq");
-        if (v ("st_on") > 0.5f)
+        static constexpr int kOrders[4][4] { { 0, 1, 2, 3 }, { 1, 0, 2, 3 }, { 0, 2, 1, 3 }, { 2, 0, 1, 3 } };
+        const int order = juce::jlimit (0, 3, (int) std::lround (apvts.getRawParameterValue ("chain_order")->load()));
+        const int delta = (int) std::lround (apvts.getRawParameterValue ("mon_delta")->load()) - 1;
+        deltaValid = false;
+        for (int k = 0; k < 4; ++k)
         {
-            ss.monoBass = v ("st_mono") > 0.5f;
-            ss.width = { v ("st_w_low") / 100.0f, v ("st_w_mid") / 100.0f, v ("st_w_high") / 100.0f };
-            ss.corrFix = v ("st_corr") > 0.5f;
-            ss.corrMin = v ("st_corr_min") / 100.0f;
+            const int s = kOrders[order][k];
+            if (s == delta) deltaBegin (buffer, numCh);
+            runStage (s, buffer, numCh);
+            if (s == delta) deltaEnd (buffer, numCh, stageLatency (s));
         }
-        else
-            ss.monoBass = false;
-        stereo.setSettings (ss);
-        stereo.process (buffer.getWritePointer (0), buffer.getWritePointer (1), buffer.getNumSamples());
+        if (delta == 4) deltaBegin (buffer, numCh);
+        processLoudness (buffer, numCh);
+        if (delta == 4) deltaEnd (buffer, numCh, stageLatency (4));
+        if (delta >= 0) deltaPos = (deltaPos + n) & (kRing - 1);
     }
 
-    // 6 · Loudness final
-    processLoudness (buffer, numCh);
+    // red de seguridad: si algo produjo NaN/inf, silencio y se reinicia el DSP en el próximo bloque
+    for (int ch = 0; ch < numCh; ++ch)
+    {
+        const float* x = buffer.getReadPointer (ch);
+        for (int i = 0; i < n; ++i)
+            if (! std::isfinite (x[i]))
+            {
+                buffer.clear();
+                dspResetRequested.store (true);
+                break;
+            }
+    }
+
+    // dither: lo último que toca la señal real
+    {
+        const int d = (int) std::lround (apvts.getRawParameterValue ("dither")->load());
+        dither.process (buffer.getArrayOfWritePointers(), numCh, n, d == 1 ? 24 : (d == 2 ? 16 : 0),
+                        apvts.getRawParameterValue ("dither_shape")->load() > 0.5f);
+    }
 
     // medición de la salida
     loudness.process (chans, numCh, n);
@@ -571,7 +617,9 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
             blockPeak[(size_t) ch].store (pk);
     }
 
-    // referencia: A/B igualado en loudness (después de medir: los medidores siguen mostrando el master)
+    // solo escucha (no cambia lo medido): bypass igualado, delta, modos, simulador, códec, referencia
+    renderMonitoring (buffer, numCh);
+    bypassPos = (bypassPos + n) & (kRing - 1);
     renderReference (buffer, numCh, hostPos, playing);
 
     // espectro / goniómetro
@@ -870,7 +918,14 @@ void ApogeoProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
         if (xml->hasTagName (apvts.state.getType()))
+        {
             apvts.replaceState (juce::ValueTree::fromXml (*xml));
+            // el monitoreo nunca se guarda prendido: evita exportar en mono, con simulador o en delta
+            for (auto* id : { "mon_bypass", "mon_mode", "mon_solo", "mon_delta", "mon_sim", "mon_codec" })
+                if (auto* p = apvts.getParameter (id))
+                    p->setValueNotifyingHost (p->getDefaultValue());
+            undoManager.clearUndoHistory();
+        }
 }
 
 juce::AudioProcessorEditor* ApogeoProcessor::createEditor()
@@ -1253,6 +1308,9 @@ void ApogeoProcessor::referenceTimer()
         if (master < -60.0f) master = loudness.shortTerm.load();
         refGainDb.store (master > -60.0f ? juce::jlimit (-24.0f, 24.0f, master - r->lufs) : 0.0f);
     }
+    // bypass igualado: la entrada se escucha al mismo loudness (corto plazo) que la salida
+    const float o = loudness.shortTerm.load(), in = inLoudness.shortTerm.load();
+    bypassGainDb.store (o > -60.0f && in > -60.0f ? juce::jlimit (-24.0f, 24.0f, o - in) : 0.0f);
 }
 
 void ApogeoProcessor::renderReference (juce::AudioBuffer<float>& buffer, int numCh, juce::int64 hostPos, bool playing)
@@ -1375,4 +1433,164 @@ void ApogeoProcessor::matchAll()
     matchWidth();
     matchDynamics();
     matchLoudness();
+}
+
+//==============================================================================
+// Cadena, delta, monitoreo
+//==============================================================================
+void ApogeoProcessor::runStage (int stage, juce::AudioBuffer<float>& buffer, int numCh)
+{
+    const int n = buffer.getNumSamples();
+    switch (stage)
+    {
+        case 0:
+            processEq (buffer, numCh);
+            break;
+        case 1:
+        {
+            orbita::DynamicsSettings ds;
+            readDynamics (ds);
+            dynamics.setSettings (ds);
+            dynamics.process (buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : buffer.getWritePointer (0), n);
+            break;
+        }
+        case 2:
+            processSaturation (buffer, numCh);
+            break;
+        case 3:
+            // Estéreo (latencia 0). Apagado corre en neutro para que prender/apagar no salte de fase.
+            if (numCh > 1)
+            {
+                auto v = [this] (const char* id) { return apvts.getRawParameterValue (id)->load(); };
+                orbita::StereoSettings ss;
+                ss.lowSplit = v ("st_mono_freq");
+                ss.highSplit = v ("st_high_freq");
+                if (v ("st_on") > 0.5f)
+                {
+                    ss.monoBass = v ("st_mono") > 0.5f;
+                    ss.width = { v ("st_w_low") / 100.0f, v ("st_w_mid") / 100.0f, v ("st_w_high") / 100.0f };
+                    ss.corrFix = v ("st_corr") > 0.5f;
+                    ss.corrMin = v ("st_corr_min") / 100.0f;
+                }
+                else
+                    ss.monoBass = false;
+                stereo.setSettings (ss);
+                stereo.process (buffer.getWritePointer (0), buffer.getWritePointer (1), n);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+int ApogeoProcessor::stageLatency (int stage) const
+{
+    switch (stage)
+    {
+        case 0: return suppressor.getLatency() + (linearActive.load() ? firSize / 2 + linearFir.getLatency() : 0);
+        case 1: return dynamics.getLatency();
+        case 2: return satLatency;
+        case 4: return oversampler != nullptr ? (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase + tpStage.getLatency() : 0;
+        default: return 0;
+    }
+}
+
+void ApogeoProcessor::deltaBegin (const juce::AudioBuffer<float>& buffer, int numCh)
+{
+    const int n = buffer.getNumSamples();
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const float* x = buffer.getReadPointer (numCh > 1 ? ch : 0);
+        float* ring = deltaRing.getWritePointer (ch);
+        for (int i = 0; i < n; ++i) ring[(deltaPos + i) & (kRing - 1)] = x[i];
+    }
+}
+
+void ApogeoProcessor::deltaEnd (const juce::AudioBuffer<float>& buffer, int numCh, int latency)
+{
+    const int n = buffer.getNumSamples();
+    if (n > deltaOut.getNumSamples() || latency >= kRing - n)
+        return;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const float* y = buffer.getReadPointer (numCh > 1 ? ch : 0);
+        const float* ring = deltaRing.getReadPointer (ch);
+        float* out = deltaOut.getWritePointer (ch);
+        for (int i = 0; i < n; ++i)
+            out[i] = y[i] - ring[(deltaPos + i - latency) & (kRing - 1)];
+    }
+    deltaValid = true;
+}
+
+void ApogeoProcessor::renderMonitoring (juce::AudioBuffer<float>& buffer, int numCh)
+{
+    auto v = [this] (const char* id) { return (int) std::lround (apvts.getRawParameterValue (id)->load()); };
+    const int n = buffer.getNumSamples();
+    const bool byp = v ("mon_bypass") > 0;
+    const int mode = v ("mon_mode"), solo = v ("mon_solo"), sim = v ("mon_sim"), codec = v ("mon_codec");
+    float* out[2] { buffer.getWritePointer (0), buffer.getWritePointer (numCh > 1 ? 1 : 0) };
+
+    bypassGain.setTargetValue (juce::Decibels::decibelsToGain (bypassGainDb.load()));
+    if (byp)
+    {
+        // la entrada sin procesar, alineada con la latencia total y al mismo loudness que la salida
+        const int lat = latencySamples.load();
+        for (int i = 0; i < n; ++i)
+        {
+            const float g = bypassGain.getNextValue();
+            for (int ch = 0; ch < numCh; ++ch)
+                out[ch][i] = bypassRing.getSample (ch, (bypassPos + i - lat) & (kRing - 1)) * g;
+        }
+    }
+    else
+    {
+        bypassGain.skip (n);
+        if (deltaValid)
+            for (int ch = 0; ch < numCh; ++ch)
+                buffer.copyFrom (ch, 0, deltaOut, ch, 0, n);
+    }
+
+    if (numCh > 1 && monitor.isActive (mode, solo, sim, codec))
+        monitor.process (out[0], out[1], n, mode, solo, sim, codec);
+    if (codec > 0)
+    {
+        const float* c[2] { out[0], out[1] };
+        codecPeak.process (c, numCh, n);
+    }
+    // seguridad: lo que se escucha nunca pasa de 0 dBFS
+    for (int ch = 0; ch < numCh; ++ch)
+        juce::FloatVectorOperations::clip (out[ch], out[ch], -1.0f, 1.0f, n);
+}
+
+bool ApogeoProcessor::isMonitoring() const
+{
+    auto v = [this] (const char* id) { return std::lround (apvts.getRawParameterValue (id)->load()); };
+    return v ("mon_bypass") > 0 || v ("mon_mode") > 0 || v ("mon_solo") > 0 || v ("mon_delta") > 0
+        || v ("mon_sim") > 0 || v ("mon_codec") > 0 || refListen.load();
+}
+
+juce::String ApogeoProcessor::monitoringDescription() const
+{
+    juce::StringArray s;
+    for (auto* id : { "mon_bypass", "mon_mode", "mon_solo", "mon_delta", "mon_sim", "mon_codec" })
+        if (auto* p = dynamic_cast<juce::RangedAudioParameter*> (apvts.getParameter (id)))
+            if (std::lround (apvts.getRawParameterValue (id)->load()) > 0)
+                s.add (std::string_view (id) == "mon_bypass" ? juce::String ("bypass igualado") : p->getCurrentValueAsText());
+    if (refListen.load()) s.add ("referencia");
+    return s.joinIntoString (", ");
+}
+
+void ApogeoProcessor::resetDsp()
+{
+    eq.reset();
+    suppressor.reset();
+    dynamics.reset();
+    saturator.reset();
+    subHarmonic.reset();
+    stereo.reset();
+    monitor.reset();
+    dither.reset();
+    if (oversampler != nullptr) oversampler->reset();
+    if (satOs != nullptr) satOs->reset();
+    linearFir.reset();
 }

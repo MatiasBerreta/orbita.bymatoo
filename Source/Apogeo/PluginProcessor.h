@@ -13,6 +13,7 @@
 #include "../Common/Saturation.h"
 #include "../Common/Stereo.h"
 #include "../Common/Analyzer.h"
+#include "../Common/Output.h"
 
 namespace apogeo
 {
@@ -71,6 +72,7 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     //==============================================================================
+    juce::UndoManager undoManager { 3000, 60 };   // historial de deshacer (antes que apvts)
     juce::AudioProcessorValueTreeState apvts;
 
     // Medición de entrada (antes de procesar)
@@ -146,7 +148,27 @@ public:
     void matchLoudness();
     void matchAll();
 
+    // Monitoreo y salida
+    orbita::TruePeakMeter codecPeak;                 // true peak después del códec simulado
+    std::atomic<float> bypassGainDb { 0.0f };
+    bool isMonitoring() const;                        // algo de monitoreo activo (no exportar así)
+    juce::String monitoringDescription() const;
+
 private:
+    orbita::Monitor monitor;
+    orbita::Dither dither;
+    static constexpr int kRing = 1 << 17;
+    juce::AudioBuffer<float> bypassRing, deltaRing, deltaOut;
+    int bypassPos = 0, deltaPos = 0;
+    bool deltaValid = false;
+    std::atomic<bool> dspResetRequested { false };
+    juce::LinearSmoothedValue<float> bypassGain;
+    void runStage (int stage, juce::AudioBuffer<float>& buffer, int numCh);
+    int stageLatency (int stage) const;
+    void deltaBegin (const juce::AudioBuffer<float>& buffer, int numCh);
+    void deltaEnd (const juce::AudioBuffer<float>& buffer, int numCh, int latency);
+    void renderMonitoring (juce::AudioBuffer<float>& buffer, int numCh);
+    void resetDsp();
     std::unique_ptr<ReferenceTrack> reference;                // dueño (hilo de mensajes)
     std::atomic<ReferenceTrack*> refAudio { nullptr };        // lo que lee el hilo de audio
     std::vector<std::unique_ptr<ReferenceTrack>> retired;

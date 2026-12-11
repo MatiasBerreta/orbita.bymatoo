@@ -905,4 +905,82 @@ private:
     std::array<juce::TextButton, 5> match;
     std::unique_ptr<juce::FileChooser> chooser;
 };
+
+//==============================================================================
+class OutputView : public ModuleView
+{
+public:
+    explicit OutputView (ApogeoProcessor& p) : proc (p)
+    {
+        const struct { const char* id; juce::Rectangle<int> r; } combos[] {
+            { "chain_order", { 296, 12, 236, 28 } }, { "mon_mode", { 538, 12, 150, 28 } },
+            { "mon_solo", { 694, 12, 140, 28 } }, { "mon_delta", { 840, 12, 160, 28 } },
+            { "mon_sim", { 296, 52, 236, 28 } }, { "mon_codec", { 538, 52, 210, 28 } },
+            { "dither", { 910, 52, 130, 28 } } };
+        for (auto& c : combos)
+        {
+            auto box = std::make_unique<juce::ComboBox>();
+            if (auto* param = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter (c.id)))
+                box->addItemList (param->choices, 1);
+            box->setBounds (c.r);
+            addAndMakeVisible (*box);
+            attachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, c.id, *box));
+            boxes.push_back (std::move (box));
+        }
+        boxes[0]->setTooltip (utf ("Orden de los m\xc3\xb3" "dulos. El loudness final siempre va \xc3\xbaltimo."));
+        boxes[3]->setTooltip (utf ("Delta: escuch\xc3\xa1 solo lo que agrega o saca un m\xc3\xb3" "dulo."));
+        boxes[5]->setTooltip (utf ("Simulaci\xc3\xb3n aproximada del c\xc3\xb3" "dec (no es el codificador real): sirve para ver si clipea."));
+        boxes[6]->setTooltip (utf ("Dither para exportar a 16 o 24 bit. Usalo solo en el export final."));
+        bypass = std::make_unique<Toggle> (proc.apvts, "mon_bypass", "BYPASS IGUALADO");
+        bypass->setTooltip (utf ("Escuch\xc3\xa1 la mezcla original al mismo loudness que el master (comparaci\xc3\xb3n honesta)."));
+        bypass->setBounds (754, 52, 150, 28);
+        shaping = std::make_unique<Toggle> (proc.apvts, "dither_shape", "SHAPING");
+        shaping->setBounds (1046, 52, 110, 28);
+        addAndMakeVisible (*bypass);
+        addAndMakeVisible (*shaping);
+        off.setButtonText ("APAGAR MONITOREO");
+        off.onClick = [this]
+        {
+            for (auto* id : { "mon_bypass", "mon_mode", "mon_solo", "mon_delta", "mon_sim", "mon_codec" })
+                if (auto* prm = proc.apvts.getParameter (id))
+                    prm->setValueNotifyingHost (prm->getDefaultValue());
+            proc.refListen.store (false);
+        };
+        off.setBounds (1006, 12, 150, 28);
+        addAndMakeVisible (off);
+    }
+
+    void tick() override
+    {
+        off.setEnabled (proc.isMonitoring());
+        repaint();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const bool mon = proc.isMonitoring();
+        const int codec = (int) std::lround (proc.apvts.getRawParameterValue ("mon_codec")->load());
+        const int d = (int) std::lround (proc.apvts.getRawParameterValue ("dither")->load());
+        Readout r { g };
+        r.line ("ESCUCHANDO", mon ? proc.monitoringDescription().substring (0, 26) : juce::String ("master (exportable)"),
+                mon ? Colours::warn : Colours::good);
+        if (codec > 0)
+        {
+            const float tp = proc.codecPeak.truePeakDb();
+            r.line (utf ("TP DESPU\xc3\x89S DEL C\xc3\x93" "DEC"), juce::String (tp, 1) + " dBTP", tp > 0.0f ? Colours::danger : Colours::text);
+        }
+        else
+            r.line ("DITHER", d == 0 ? juce::String ("apagado") : (d == 1 ? juce::String ("24 bit") : juce::String ("16 bit")));
+        const double ms = 1000.0 * proc.latencySamples.load() / juce::jmax (1.0, proc.currentSampleRate.load());
+        r.line ("LATENCIA TOTAL", juce::String (ms, 1) + " ms");
+        r.line ("SEGURIDAD", utf ("techo + anti-NaN activos"), Colours::textDim);
+    }
+
+private:
+    ApogeoProcessor& proc;
+    std::vector<std::unique_ptr<juce::ComboBox>> boxes;
+    std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment>> attachments;
+    std::unique_ptr<Toggle> bypass, shaping;
+    juce::TextButton off;
+};
 } // namespace apogeo::views

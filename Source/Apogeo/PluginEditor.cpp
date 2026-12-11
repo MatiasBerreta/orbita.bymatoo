@@ -353,6 +353,14 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     };
     addAndMakeVisible (resetButton);
 
+    // historial: cada gesto (soltar el mouse) es un paso de deshacer
+    undoButton.onClick = [this] { proc.undoManager.undo(); };
+    redoButton.onClick = [this] { proc.undoManager.redo(); };
+    undoButton.setTooltip (utf ("Deshace el \xc3\xbaltimo cambio del plugin"));
+    redoButton.setTooltip ("Rehace lo deshecho");
+    addAndMakeVisible (undoButton);
+    addAndMakeVisible (redoButton);
+
     // ventana de Hann y frecuencias de los puntos del espectro
     for (int i = 0; i < apogeo::kFftSize; ++i)
         window[(size_t) i] = 0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * (float) i / (float) apogeo::kFftSize);
@@ -381,7 +389,8 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     moduleViews[6] = std::make_unique<apogeo::views::StereoView> (proc);
     moduleViews[7] = std::make_unique<apogeo::views::LoudnessView> (proc);
     moduleViews[8] = std::make_unique<apogeo::views::ReferenceView> (proc);
-    const char* tabNames[] { "AN\xc3\x81LISIS", "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "SATURACI\xc3\x93N", "EST\xc3\x89REO", "LOUDNESS", "REFERENCIA" };
+    moduleViews[9] = std::make_unique<apogeo::views::OutputView> (proc);
+    const char* tabNames[] { "AN\xc3\x81LISIS", "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "SATURACI\xc3\x93N", "EST\xc3\x89REO", "LOUDNESS", "REFERENCIA", "SALIDA" };
 
     // EQ: puntos arrastrables sobre el espectro, sincronizados con la pestaña EQ
     auto* eqView = static_cast<apogeo::views::EqView*> (moduleViews[2].get());
@@ -432,6 +441,8 @@ void ApogeoEditor::resized()
     readoutArea = kReadout;
     targetBox.setBounds (850, 18, 250, 28);
     resetButton.setBounds (1114, 18, 70, 28);
+    undoButton.setBounds (600, 18, 84, 28);
+    redoButton.setBounds (688, 18, 80, 28);
     for (int i = 0; i < kNumModules; ++i)
     {
         moduleTabs[(size_t) i].setBounds (kInputPanel.getX() + 14 + i * (1140 / kNumModules), kInputPanel.getY() + 8, 1140 / kNumModules - 8, 24);
@@ -444,6 +455,10 @@ void ApogeoEditor::resized()
 
 void ApogeoEditor::timerCallback()
 {
+    if (! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown())
+        proc.undoManager.beginNewTransaction();
+    undoButton.setEnabled (proc.undoManager.canUndo());
+    redoButton.setEnabled (proc.undoManager.canRedo());
     int fresh = 0;
     for (int n; (n = proc.popScope (popL.data(), popR.data(), (int) popL.size())) > 0;)
     {
@@ -693,6 +708,12 @@ void ApogeoEditor::paintReadouts (juce::Graphics& g, juce::Rectangle<float> area
     std::vector<Warn> warns;
     const float corr = proc.correlation.value.load();
     const float dc = juce::jmax (std::fabs (proc.dcOffset[0].load()), std::fabs (proc.dcOffset[1].load()));
+
+    // avisos finales de salida
+    if (proc.isMonitoring())
+        warns.push_back ({ utf ("Escuchando: ") + proc.monitoringDescription() + utf (". Apagalo antes de exportar"), Colours::danger });
+    if (proc.apvts.getRawParameterValue ("mon_codec")->load() > 0.5f && proc.codecPeak.truePeakDb() > 0.0f)
+        warns.push_back ({ utf ("En el c\xc3\xb3" "dec simulado pasa 0 dBTP: baj\xc3\xa1 el techo a -1 o menos"), Colours::warn });
 
     if (mom <= -70.0f && ! valid)
         warns.push_back ({ utf ("Esperando se\xc3\xb1" "al\xe2\x80\xa6"), Colours::textDim });
