@@ -30,7 +30,7 @@ endif()
 #==============================================================================
 # APOGEO.BYMATOO - mastering (Etapa 1)
 juce_add_plugin(ApogeoByMatoo
-    VERSION 1.0.0
+    VERSION 1.0.1
     COMPANY_NAME "Matoo"
     COMPANY_WEBSITE "https://github.com/MatiasBerreta"
     PLUGIN_MANUFACTURER_CODE Mato
