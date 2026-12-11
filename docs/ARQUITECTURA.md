@@ -9,7 +9,7 @@ Suite de mezcla y mastering con asistente de IA, para Ableton Live 12 (VST3, Win
 | Suite | **ÓRBITA** | Todo gira alrededor de tu tema. |
 | Plugin de mastering (Etapa 1) | **APOGEO.BYMATOO** | El apogeo es el punto más alto de una órbita: el master en su punto máximo de volumen y prolijidad. |
 | Plugin de mezcla por bus (Etapa 2) | **SATELITE.BYMATOO** | Una instancia por grupo; los satélites se comunican entre sí y con el master. |
-| Asistente de IA (Etapa 3) | **COPILOTO** | Chat dentro de los dos plugins. Decide parámetros, nunca toca el audio en tiempo real. |
+| Asistente de IA (Etapa 3) | **COPILOTO** | Opcional. Chat dentro de los dos plugins. Decide parámetros, nunca toca el audio en tiempo real. |
 
 ## Principios
 
@@ -17,6 +17,7 @@ Suite de mezcla y mastering con asistente de IA, para Ableton Live 12 (VST3, Win
 2. **Latencia estable**: la cadena reporta una sola latencia a Ableton. Prender o apagar módulos no la cambia (la saturación y el estéreo corren siempre, el dry va retrasado igual); solo cambia al pasar la EQ a fase lineal o al activar la multibanda, que son decisiones de setup, no de automatización.
 3. **Seguridad**: cada parámetro que toque el modo automático o la IA pasa por límites (por ejemplo, ninguna banda de EQ automática mueve más de ±6 dB, el limitador nunca baja de techo −0,1 dBTP).
 4. **Respetar el tema**: el modo automático corrige problemas y acerca a la curva objetivo con moderación; no cambia la producción.
+5. **La IA es opcional**: APOGEO y SATELITE funcionan al 100 % sin IA, sin API key y sin internet: ANALIZAR, los AUTO de cada módulo, el balance y los pedidos en texto de SATELITE corren dentro del plugin. Sin clave ni conexión no aparece ningún aviso ni error; COPILOTO solo se activa si el usuario lo configura. El chequeo `tools/check-offline.sh` (workflow *Plugins sin IA ni internet*) falla si el código de los plugins usa red, pide una clave o abre ventanas emergentes.
 
 ## APOGEO · cadena de señal
 

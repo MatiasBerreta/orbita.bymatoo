@@ -1,0 +1,21 @@
+name: Plugins sin IA ni internet
+
+on:
+  push:
+    branches: [main, satelite, satelite-ci2]
+    paths:
+      - "Source/**"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "tools/check-offline.sh"
+      - ".github/workflows/offline-check.yml"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  offline:
+    name: APOGEO y SATELITE funcionan sin IA, red ni API key
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tools/check-offline.sh

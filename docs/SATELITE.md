@@ -89,7 +89,7 @@ En la pestaña RED hay una caja para pedir cambios en castellano. Se aplican con
 | “muteá las voces” / “desmuteá el kick” | mute |
 
 El destino se busca primero por el nombre de la pista y después por el tipo (hat, bajo, voz, lead, pad, synth, fx, clap, kick).
-La función (`Source/Satelite/Assistant.h`) es pura y queda lista para conectarla a una IA externa.
+Los pedidos los entiende el propio plugin (`Source/Satelite/Assistant.h`): no usan IA, internet ni API key. La función es pura y queda lista para que COPILOTO, si lo activás, la use.
 
 ## Latencia
 
