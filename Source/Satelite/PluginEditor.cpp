@@ -44,6 +44,9 @@ SateliteEditor::SateliteEditor (SateliteProcessor& p)
     addPage ("LIMPIEZA", new CleanPage (proc));
     addPage ("EQ", new EqPage (proc));
     addPage ("DINAMICA", new DynPage (proc));
+    addPage ("COLOR", new ColorPage (proc));
+    addPage ("ESTEREO", new StereoPage (proc));
+    addPage ("ESPACIO", new SpacePage (proc));
     addPage ("GRAVES", new LowPage (proc));
 
     faderSlider.setSliderStyle (juce::Slider::LinearVertical);
