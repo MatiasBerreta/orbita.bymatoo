@@ -195,37 +195,45 @@ void ApogeoProcessor::autoLoudnessStep()
         lastLoudAuto = false;
         return;
     }
-    if (! lastLoudAuto)
+    if (! lastLoudAuto || loudAutoRestart.exchange (false))
     {
         lastLoudAuto = true;
         loudAutoSince = now;
         loudMaxShortTerm = -100.0f;
+        cleanDriveCap = 18.0f;
+        driveHistory.clear();
         loudAutoState.store (1);
     }
 
     const float st = loudness.shortTerm.load();
-    if (st <= -70.0f || now - loudAutoSince < 3000.0)
+    if (st <= -70.0f || now - loudAutoSince < 3500.0)
     {
-        loudAutoState.store (1);
+        loudAutoState.store (1);   // esperando que el corto plazo (3 s) refleje la cadena actual
         return;
     }
 
     if (now - lastLoudAdjust < 750.0)
         return;   // esperando que se asiente el último ajuste
 
-    // seguridad primero: si el limitador o el clipper se pasan del máximo, baja el empuje (también en los breaks)
-    const bool over = grHoldTimer > kLimiterMaxDb || clipHoldTimer > kClipMaxDb;
-    if (over)
+    auto* p = apvts.getParameter ("drive");
+    if (p == nullptr) return;
+    const float cur = p->convertFrom0to1 (p->getValue());
+    auto setDrive = [&] (float next)
     {
-        if (auto* p = apvts.getParameter ("drive"))
-        {
-            const float cur = p->convertFrom0to1 (p->getValue());
-            const float excess = juce::jmax (grHoldTimer - kLimiterSoftDb, clipHoldTimer - kClipSoftDb);
-            const float next = juce::jmax (0.0f, cur - juce::jlimit (0.5f, 2.0f, excess));
-            if (next < cur - 0.05f)
-                p->setValueNotifyingHost (p->convertTo0to1 (next));
-        }
+        p->setValueNotifyingHost (p->convertTo0to1 (next));
+        driveHistory.push_back ({ now, next - cur });
         lastLoudAdjust = now;
+    };
+
+    // seguridad primero: si el limitador o el clipper se pasan del máximo, baja el empuje (también en los breaks)
+    // y recuerda hasta dónde se puede subir limpio, para no volver a pasarse (sin ir y venir)
+    if (grHoldTimer > kLimiterMaxDb || clipHoldTimer > kClipMaxDb)
+    {
+        const float excess = juce::jmax (grHoldTimer - kLimiterSoftDb, clipHoldTimer - kClipSoftDb);
+        const float next = juce::jmax (0.0f, cur - juce::jlimit (0.5f, 2.0f, excess));
+        cleanDriveCap = juce::jmin (cleanDriveCap, juce::jmax (0.0f, cur - 1.0f));
+        if (next < cur - 0.05f) setDrive (next);
+        else lastLoudAdjust = now;
         loudAutoState.store (4);
         return;
     }
@@ -234,40 +242,38 @@ void ApogeoProcessor::autoLoudnessStep()
     if (st < loudMaxShortTerm - 4.0f)
         return;   // parte tranquila (intro / break)
 
-    const float err = getTargetLufs() - st;
+    // el corto plazo es un promedio de 3 s: los cambios recientes todavía no se ven del todo.
+    // Se predice dónde va a quedar para no pasarse del objetivo.
+    while (! driveHistory.empty() && now - driveHistory.front().first > 3000.0)
+        driveHistory.erase (driveHistory.begin());
+    float pending = 0.0f;
+    for (auto& h : driveHistory)
+        pending += h.second * (float) (1.0 - (now - h.first) / 3000.0);
+    const float err = getTargetLufs() - (st + pending);
     if (std::fabs (err) < 0.3f)
     {
         loudAutoState.store (3);
         return;
     }
 
-    float step = juce::jlimit (-1.5f, 1.5f, 0.6f * err);
+    float step = juce::jlimit (-1.5f, 1.0f, 0.7f * err);
     if (step > 0.0f)
     {
-        // cerca de los límites sube de a poco; en el límite suave no sube más
-        const float roomLim = kLimiterSoftDb - grHoldTimer, roomClip = kClipSoftDb - clipHoldTimer;
-        const float room = juce::jmin (roomLim, roomClip);
-        if (room <= 0.0f)
+        // cerca de los límites sube de a poco; en el límite suave (o en el tope limpio) no sube más
+        const float room = juce::jmin (kLimiterSoftDb - grHoldTimer, kClipSoftDb - clipHoldTimer);
+        const float next = juce::jmin (cleanDriveCap, cur + juce::jmin (step, juce::jmax (0.2f, room)));
+        if (room <= 0.0f || next <= cur + 0.05f)
         {
-            loudAutoState.store (4);
+            loudAutoState.store (4);   // no llega al objetivo sin distorsionar: se queda acá
             return;
         }
-        step = juce::jmin (step, juce::jmax (0.2f, room));
+        setDrive (next);
     }
-
-    if (auto* p = apvts.getParameter ("drive"))
+    else
     {
-        const float cur = p->convertFrom0to1 (p->getValue());
-        const float next = juce::jlimit (0.0f, 18.0f, cur + step);
-        if (std::fabs (next - cur) > 0.05f)
-            p->setValueNotifyingHost (p->convertTo0to1 (next));
-        else if (step > 0.0f)
-        {
-            loudAutoState.store (4);   // llegó al máximo de seguridad (+18 dB)
-            return;
-        }
+        const float next = juce::jmax (0.0f, cur + step);
+        if (next < cur - 0.05f) setDrive (next);
     }
-    lastLoudAdjust = now;
     loudAutoState.store (2);
 }
 
@@ -517,6 +523,10 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     satDelayPos = 0;
     satOnSmooth.reset (sampleRate, 0.03);
     satOnSmooth.setCurrentAndTargetValue (apvts.getRawParameterValue ("sat_on")->load() > 0.5f ? 1.0f : 0.0f);
+    stOnSmooth.reset (sampleRate, 0.03);
+    stOnSmooth.setCurrentAndTargetValue (apvts.getRawParameterValue ("st_on")->load() > 0.5f ? 1.0f : 0.0f);
+    stDry.setSize (2, maxBlock, false, true, true);
+    stereoIdle = false;
     firSize = sampleRate <= 50000.0 ? 8192 : (sampleRate <= 100000.0 ? 16384 : 32768);
     linearFir.prepare ({ sampleRate, (juce::uint32) maxBlock, 2 });
     linearFir.reset();
@@ -1167,6 +1177,7 @@ void ApogeoProcessor::applyMaster()
     setParam ("in_gain", newIn);
     setParam ("in_auto", 0.0f);
     const float stagingDelta = newIn - oldIn;   // el análisis se midió con la ganancia anterior
+    stagedPeakDb = rawPeak > -70.0f ? rawPeak + newIn : -100.0f;
 
     // EQ tonal: corrige hacia la curva del estilo, al 60 % y con límites chicos (respeta la mezcla)
     setParam ("eq_on", 1.0f);
@@ -1248,14 +1259,15 @@ void ApogeoProcessor::applyMaster()
         if (inMaxShortTerm > -70.0f)
         {
             const float loudAfterStaging = inMaxShortTerm + newIn;   // corto plazo de los drops, ya con la entrada ajustada
-            d = getTargetLufs() - loudAfterStaging - 1.0f;           // 1 dB de margen: se acerca desde abajo
+            d = getTargetLufs() - loudAfterStaging - 2.0f;           // 2 dB de margen: se acerca desde abajo
         }
-        const float clean = (-1.0f - kStagingPeakDb) + kLimiterSoftDb;   // empuje que el limitador absorbe limpio
+        const float clean = -1.0f - kStagingPeakDb;   // picos al techo antes de EQ/compresión: sin reducción todavía
         d = juce::jlimit (0.0f, clean, d);
         setParam ("drive", std::round (d * 10.0f) / 10.0f);
     }
     setParam ("loud_on", 1.0f);
     setParam ("loud_auto", 1.0f);
+    loudAutoRestart.store (true);   // el auto loudness espera a medir la cadena nueva antes de tocar el empuje
     requestMeterReset();
 }
 
@@ -1532,24 +1544,43 @@ void ApogeoProcessor::runStage (int stage, juce::AudioBuffer<float>& buffer, int
             processSaturation (buffer, numCh);
             break;
         case 3:
-            // Estéreo (latencia 0). Apagado corre en neutro para que prender/apagar no salte de fase.
+            // Estéreo (latencia 0). Apagado NO toca la señal (sus cruces de banda corren la fase de los graves);
+            // al prender o apagar hace un fundido corto contra la señal seca, sin clicks.
             if (numCh > 1)
             {
                 auto v = [this] (const char* id) { return apvts.getRawParameterValue (id)->load(); };
+                stOnSmooth.setTargetValue (v ("st_on") > 0.5f ? 1.0f : 0.0f);
+                if (! stOnSmooth.isSmoothing() && stOnSmooth.getTargetValue() < 0.5f)
+                {
+                    if (! stereoIdle) { stereo.reset(); stereoIdle = true; }
+                    break;
+                }
+                stereoIdle = false;
                 orbita::StereoSettings ss;
                 ss.lowSplit = v ("st_mono_freq");
                 ss.highSplit = v ("st_high_freq");
-                if (v ("st_on") > 0.5f)
-                {
-                    ss.monoBass = v ("st_mono") > 0.5f;
-                    ss.width = { v ("st_w_low") / 100.0f, v ("st_w_mid") / 100.0f, v ("st_w_high") / 100.0f };
-                    ss.corrFix = v ("st_corr") > 0.5f;
-                    ss.corrMin = v ("st_corr_min") / 100.0f;
-                }
-                else
-                    ss.monoBass = false;
+                ss.monoBass = v ("st_mono") > 0.5f;
+                ss.width = { v ("st_w_low") / 100.0f, v ("st_w_mid") / 100.0f, v ("st_w_high") / 100.0f };
+                ss.corrFix = v ("st_corr") > 0.5f;
+                ss.corrMin = v ("st_corr_min") / 100.0f;
                 stereo.setSettings (ss);
-                stereo.process (buffer.getWritePointer (0), buffer.getWritePointer (1), n);
+                for (int start = 0; start < n; start += maxBlock)
+                {
+                    const int len = juce::jmin (maxBlock, n - start);
+                    float* l = buffer.getWritePointer (0) + start;
+                    float* r = buffer.getWritePointer (1) + start;
+                    stDry.copyFrom (0, 0, l, len);
+                    stDry.copyFrom (1, 0, r, len);
+                    stereo.process (l, r, len);
+                    const float* dl = stDry.getReadPointer (0);
+                    const float* dr = stDry.getReadPointer (1);
+                    for (int i = 0; i < len; ++i)
+                    {
+                        const float g = stOnSmooth.getNextValue();
+                        l[i] = dl[i] + g * (l[i] - dl[i]);
+                        r[i] = dr[i] + g * (r[i] - dr[i]);
+                    }
+                }
             }
             break;
         default:

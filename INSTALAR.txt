@@ -29,6 +29,11 @@ Masterizar en un boton
 3. A los 20 s de musica se aplica solo (con 8 s ya podes tocar APLICAR YA).
    Configura entrada, EQ, supresor, dinamica, saturacion, estereo y loudness segun lo
    que detecto. La lista "DETECTADO Y CORREGIDO" te dice que encontro.
+   Orden: primero ajusta la entrada (picos a -6 dBTP), despues corrige (EQ, dinamica),
+   despues da color (saturacion suave) y al final el volumen. Nunca pasa de 3-4 dB de
+   reduccion en el limitador ni 1,5-2,5 dB en el clipper: si el tema no llega limpio al
+   objetivo, queda un poco mas bajo y te avisa ("frenado: limpio antes que fuerte").
+   Con el plugin recien puesto suena igual que sin el.
 4. Escucha. Si algo no te gusta, ajusta el modulo a mano o toca DESHACER.
 
 Comparar honestamente

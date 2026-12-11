@@ -223,6 +223,9 @@ private:
     void renderReference (juce::AudioBuffer<float>& buffer, int numCh, juce::int64 hostPos, bool playing);
     juce::ValueTree preAnalysis;
     float inMaxShortTerm = -100.0f;   // corto plazo máximo de la entrada durante el análisis (drops)
+  public:
+    float stagedPeakDb = -100.0f;     // picos de entrada después del gain staging del último ANALIZAR (dBTP)
+  private:
     void analysisStep();
     void detectProblems();
     void applyMaster();
@@ -253,6 +256,9 @@ private:
     juce::AudioBuffer<float> satWet, satDelay, satUpDry;
     int satLatency = 0, satDelayPos = 0;
     juce::LinearSmoothedValue<float> satOnSmooth;
+    juce::LinearSmoothedValue<float> stOnSmooth;   // estéreo: fundido al prender/apagar
+    juce::AudioBuffer<float> stDry;
+    bool stereoIdle = false;
     void processSaturation (juce::AudioBuffer<float>&, int numCh);
     orbita::LookaheadLimiter limiter;
     orbita::TruePeakStage tpStage;
@@ -278,6 +284,9 @@ private:
     bool lastLoudAuto = false;
     double loudAutoSince = 0.0, lastLoudAdjust = 0.0;
     float loudMaxShortTerm = -100.0f, grHoldTimer = 0.0f;
+    std::atomic<bool> loudAutoRestart { false };            // el ANALIZAR pide empezar de cero (esperar 3,5 s)
+    float cleanDriveCap = 18.0f;                            // empuje máximo que se probó limpio
+    std::vector<std::pair<double, float>> driveHistory;     // (ms, cambio) de los últimos 3 s, para predecir el corto plazo
 
     juce::AbstractFifo scopeFifo { apogeo::kScopeFifoSize };
     std::vector<float> scopeL, scopeR;

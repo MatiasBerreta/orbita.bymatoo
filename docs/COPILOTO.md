@@ -60,6 +60,13 @@ Cada cambio pasa por `validate()` antes de tocar un parámetro:
 - Máximo 40 cambios por pedido; valores inválidos (NaN) rechazados.
 - Lo recortado se marca "recortado por seguridad" y Claude recibe el resultado real en el siguiente pedido.
 
+### Mastering limpio (APOGEO)
+
+- **Gain staging primero**: si la entrada no tiene picos cerca de −6 dBTP, APOGEO la ajusta en el mismo paso que los cambios de COPILOTO (y se deshace junto).
+- **El volumen va al final**: con el loudness automático prendido, COPILOTO no puede tocar el empuje; cambia el objetivo y APOGEO sube el volumen de a poco.
+- **Saturación moderada**: `sat_drive` hasta 6 dB y de a 2 dB por pedido; el prompt pide 0 a 3 dB y nunca para ganar volumen.
+- **Control de distorsión**: 4 s de audio después de cada cambio, APOGEO mide y agrega al chat el loudness, el true peak y la reducción del limitador y del clipper (con aviso si hay riesgo). Si el limitador pasa 4 dB o el clipper 2,5 dB, **deshace el cambio solo** y lo avisa; Claude recibe esa medición en el pedido siguiente.
+
 ## Cómo funciona por dentro
 
 - `Source/Copiloto/CopilotoCore.h`: configuración, catálogo, armado del pedido, lectura de la respuesta y límites. Sin red.

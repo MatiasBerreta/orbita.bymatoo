@@ -190,7 +190,7 @@ int main()
         rig.proc->startAnalysis();
         rig.run (song, 22.0);
         check ("el analisis termino y aplico", rig.proc->analysisState == ApogeoProcessor::AnalysisState::done);
-        const float staged = rig.proc->inTruePeak.truePeakDb() + rig.get ("in_gain");
+        const float staged = rig.proc->stagedPeakDb;
         check ("gain staging: picos de entrada a -6 dBTP (" + juce::String (staged, 1) + ")", std::abs (staged + 6.0f) < 1.0f);
         check ("saturacion moderada (" + juce::String (rig.get ("sat_drive"), 1) + " dB)", rig.get ("sat_drive") <= ApogeoProcessor::kMaxAutoSatDrive + 0.01f);
         check ("orden: correccion, color y volumen al final", rig.get ("chain_order") < 0.5f);
@@ -201,6 +201,9 @@ int main()
         rig.run (song, 30.0, [&]
         {
             const double since = rig.clockMs - t0;
+            if (std::fmod (since, 2000.0) < 250.0)
+                std::printf ("    t=%4.1fs empuje %5.1f  corto %6.1f  lim %4.1f  clip %4.1f  estado %d\n", since / 1000.0, rig.get ("drive"),
+                             rig.proc->loudness.shortTerm.load(), rig.proc->grRecentDb.load(), rig.proc->clipRecentDb.load(), rig.proc->loudAutoState.load());
             if (since < 1000.0) return;   // el primer segundo todavía suena lo de antes
             maxLim = std::max (maxLim, rig.proc->grRecentDb.load());
             maxClip = std::max (maxClip, rig.proc->clipRecentDb.load());
