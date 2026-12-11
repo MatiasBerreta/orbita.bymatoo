@@ -160,7 +160,7 @@ public:
     // mide el pico del tema completo; después de Analizar, de cada pedido al asistente o del botón, mueve TODOS los
     // faders de salida la misma cantidad de dB. No corre solo: nunca en bucle.
     static constexpr float kMasterTargetDb = -6.0f, kMasterTolDb = 0.5f;
-    bool isMainInstance() const { return isMain.load(); }
+    bool isMainInstance() const { return getType() == satelite::kMain; }
     void requestPeakAdjust (const juce::String& reason = "boton", juce::uint32 group = 0);
     juce::String masterStatus() const;          // "Master: pico -2.0 dBFS · sobran 4.0 dB ..."
     juce::String lastPeakReport;                // último ajuste pedido por esta instancia

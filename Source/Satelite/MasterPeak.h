@@ -82,8 +82,14 @@ struct MasterPeaks
     juce::String serialize() const
     {
         juce::MemoryOutputStream os;
+        const float delta = staleDelta();   // lo estimado se guarda ya estimado
         os.writeInt ((int) segs.size());
-        for (auto& s : segs) { os.writeInt64 (s.first); os.writeFloat (s.second.peak); os.writeBool (s.second.fresh); }
+        for (auto& s : segs)
+        {
+            os.writeInt64 (s.first);
+            os.writeFloat (s.second.fresh || s.second.peak <= -99.0f ? s.second.peak : s.second.peak + delta);
+            os.writeBool (s.second.fresh);
+        }
         return os.getMemoryBlock().toBase64Encoding();
     }
 
