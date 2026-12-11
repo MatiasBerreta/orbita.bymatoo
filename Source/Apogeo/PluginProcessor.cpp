@@ -182,10 +182,17 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
 // limpio, se queda más bajo y lo avisa (estado 4).
 void ApogeoProcessor::autoLoudnessStep()
 {
-    grHoldTimer = juce::jmax (grForTimer.exchange (0.0f), grHoldTimer - 0.75f);
+    const float limNow = grForTimer.exchange (0.0f), clipNow = clipGrForTimer.exchange (0.0f);
+    grHoldTimer = juce::jmax (limNow, grHoldTimer - 0.75f);
     grRecentDb.store (grHoldTimer);
-    clipHoldTimer = juce::jmax (clipGrForTimer.exchange (0.0f), clipHoldTimer - 0.5f);
+    clipHoldTimer = juce::jmax (clipNow, clipHoldTimer - 0.5f);
     clipRecentDb.store (clipHoldTimer);
+    // para decidir se usa el máximo real de los últimos 3 s (los golpes de kick varían de uno a otro)
+    limWindow[(size_t) winPos] = limNow;
+    clipWindow[(size_t) winPos] = clipNow;
+    winPos = (winPos + 1) % (int) limWindow.size();
+    const float lim3 = *std::max_element (limWindow.begin(), limWindow.end());
+    const float clip3 = *std::max_element (clipWindow.begin(), clipWindow.end());
 
     const bool autoOn = loudAuto->load() > 0.5f && loudOn->load() > 0.5f;
     const double now = nowMs();
@@ -227,20 +234,23 @@ void ApogeoProcessor::autoLoudnessStep()
 
     // seguridad primero: si el limitador o el clipper se pasan del máximo, baja el empuje (también en los breaks)
     // y recuerda hasta dónde se puede subir limpio, para no volver a pasarse (sin ir y venir)
-    if (grHoldTimer > kLimiterMaxDb || clipHoldTimer > kClipMaxDb)
+    if (lim3 > kLimiterMaxDb || clip3 > kClipMaxDb)
     {
-        const float excess = juce::jmax (grHoldTimer - kLimiterSoftDb, clipHoldTimer - kClipSoftDb);
+        const float excess = juce::jmax (lim3 - kLimiterSoftDb, clip3 - kClipSoftDb);
         const float next = juce::jmax (0.0f, cur - juce::jlimit (0.5f, 2.0f, excess));
         cleanDriveCap = juce::jmin (cleanDriveCap, juce::jmax (0.0f, cur - 1.0f));
         if (next < cur - 0.05f) setDrive (next);
         else lastLoudAdjust = now;
+        limWindow.fill (0.0f);   // la próxima decisión, con lo que suene después de bajar
+        clipWindow.fill (0.0f);
         loudAutoState.store (4);
         return;
     }
 
     loudMaxShortTerm = juce::jmax (st, loudMaxShortTerm - 0.05f);
-    if (st < loudMaxShortTerm - 4.0f)
-        return;   // parte tranquila (intro / break)
+    if (st < loudMaxShortTerm - 1.5f)
+        return;   // fuera de la parte fuerte (intro, break, entrada al drop): no se toca el empuje
+                  // (si se subiera en el break, al volver el drop se pasaría)
 
     // el corto plazo es un promedio de 3 s: los cambios recientes todavía no se ven del todo.
     // Se predice dónde va a quedar para no pasarse del objetivo.
@@ -260,7 +270,7 @@ void ApogeoProcessor::autoLoudnessStep()
     if (step > 0.0f)
     {
         // cerca de los límites sube de a poco; en el límite suave (o en el tope limpio) no sube más
-        const float room = juce::jmin (kLimiterSoftDb - grHoldTimer, kClipSoftDb - clipHoldTimer);
+        const float room = juce::jmin (kLimiterSoftDb - lim3, kClipSoftDb - clip3);
         const float next = juce::jmin (cleanDriveCap, cur + juce::jmin (step, juce::jmax (0.2f, room)));
         if (room <= 0.0f || next <= cur + 0.05f)
         {
@@ -296,7 +306,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "in_gain", 1 }, "Input Gain",
         juce::NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "in_auto", 1 }, "Auto Gain", false));
-    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "dc_on", 1 }, "DC Removal", true));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "dc_on", 1 }, "DC Removal", false));
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "sub_on", 1 }, "Subsonic", false));
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "sub_freq", 1 }, "Subsonic Freq",
         juce::NormalisableRange<float> (10.0f, 60.0f, 0.5f, 0.6f), 25.0f, juce::AudioParameterFloatAttributes().withLabel ("Hz")));

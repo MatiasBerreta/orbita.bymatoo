@@ -285,6 +285,8 @@ private:
     double loudAutoSince = 0.0, lastLoudAdjust = 0.0;
     float loudMaxShortTerm = -100.0f, grHoldTimer = 0.0f;
     std::atomic<bool> loudAutoRestart { false };            // el ANALIZAR pide empezar de cero (esperar 3,5 s)
+    std::array<float, 12> limWindow {}, clipWindow {};      // reducción por tick, últimos 3 s
+    int winPos = 0;
     float cleanDriveCap = 18.0f;                            // empuje máximo que se probó limpio
     std::vector<std::pair<double, float>> driveHistory;     // (ms, cambio) de los últimos 3 s, para predecir el corto plazo
 
