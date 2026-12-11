@@ -113,6 +113,19 @@ Reglas que el plugin impone siempre (también sobre lo que proponga la IA):
 
 Funciona sin IA, sin internet y sin API key (`Source/Satelite/Agent.h`, reglas locales).
 
+## Picos del master a -6 dBFS (regla principal)
+
+- **Instancia Main:** poné un SATELITE en el master de Ableton, al final de la cadena, y elegí el tipo **Main (master)** (si la pista se llama "Main" se elige solo). No procesa: deja pasar el audio intacto y solo mide.
+- **Qué mide:** el pico del master en TODO el tema, por posición (tramos de 0,1 s). Lo que suena en el momento no cambia el resultado: si ahora suena el break, el pico sigue siendo el del drop. Se guarda con el proyecto.
+- **Cuándo ajusta:** solo después de **Analizar**, de un **pedido al asistente** o del botón **PICOS A -6**. Nunca corre solo ni en bucle.
+- **Cómo ajusta:** calcula cuánto le falta o sobra al pico del master para llegar a -6 dBFS y mueve **exactamente esa cantidad** el fader de salida de las instancias que suman directo al master. Ningún canal se lleva a -6: todos se mueven lo mismo, el balance queda idéntico y no se toca nada más (ni EQ, ni compresión, ni envíos; nunca un limitador ni un clipper).
+  - Si hay un SATELITE de tipo Mix Bus, se mueve solo ese, porque todo pasa por él. Si hay buses de grupo, se mueven los buses y no los canales de adentro. Así el compresor de un bus no recibe otro nivel.
+- **Pedidos al asistente:** primero se aplica lo pedido y después se reajusta todo junto. Lo pedido queda igual respecto de los demás canales.
+- **Confirmación:** en el chat de la instancia que lo pidió aparece el pico antes → después, cuántos dB se movieron y el fader de cada canal.
+  - Después vuelve a medir. Si el master no quedó en -6 ± 0,5 dB, lo avisa y corrige (como mucho 2 veces).
+  - Si la mezcla cambió y todavía no se volvió a escuchar todo el tema, el pico se estima con lo que ya se escuchó (dice "estimado"). La verificación definitiva es cuando se vuelve a escuchar el tema completo.
+- **En todas las instancias** se ve "Master: pico X dBFS · faltan/sobran Y dB".
+
 ## Origen de cada cambio
 
 Cada cambio de parámetro lleva su origen: **vos** (perilla, automatización de Ableton), **la IA**, **el motor

@@ -765,6 +765,7 @@ void SateliteProcessor::tick()
         }
     }
 
+    isMain = getType() == kMain;   // también al final: el tipo puede cambiar en este mismo tick (nombre de la pista)
     publish();
     agentStep();
     masterTick();
@@ -1795,6 +1796,14 @@ void SateliteProcessor::masterAdjust (bool correction)
         return;
     }
     const float shift = juce::jlimit (lo, hi, want);
+    if (std::fabs (want) > 0.2f && std::fabs (shift) < 0.05f)
+    {
+        network->postPeakReport (u8 ("Picos del master: ") + juce::String (before, 1) + u8 (" dBFS. No puedo moverlos ") + juce::String (want, 1)
+                                 + u8 (" dB: alg\xc3\xban fader de salida ya est\xc3\xa1 en su l\xc3\xadmite (-48 / +12 dB). Revis\xc3\xa1 el nivel de entrada (trim)."),
+                                 peakPending.requester);
+        peakState = 0;
+        return;
+    }
     if (std::fabs (want) <= 0.2f)
     {
         network->postPeakReport (u8 ("Picos del master: ") + juce::String (before, 1) + u8 (" dBFS, ya est\xc3\xa1 en -6 (\xc2\xb1 0,2). No muevo nada."), peakPending.requester);
