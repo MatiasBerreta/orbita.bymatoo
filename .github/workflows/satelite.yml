@@ -6,7 +6,7 @@ on:
     paths:
       - "Source/Satelite/**"
       - "Tests/SateliteTest.cpp"
-      - "Source/Common/Copiloto/**"
+      - "Source/Copiloto/**"
       - "cmake/Satelite.cmake"
       - "CMakeLists.txt"
       - ".github/workflows/satelite.yml"

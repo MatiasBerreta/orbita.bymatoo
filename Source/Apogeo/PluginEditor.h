@@ -5,7 +5,7 @@
 #include "PluginProcessor.h"
 #include "../Common/OrbitaLookAndFeel.h"
 #include "ModuleViews.h"
-#include "../Common/Copiloto/ChatView.h"
+#include "../Copiloto/ChatView.h"
 
 namespace apogeo
 {

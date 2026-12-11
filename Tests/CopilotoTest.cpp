@@ -1,7 +1,7 @@
 // COPILOTO (Etapa 3): límites de seguridad, armado del pedido a la API, lectura de respuestas,
 // charla completa con una API simulada (sin red ni API key), deshacer, y captura del chat.
 #include <juce_gui_basics/juce_gui_basics.h>
-#include "../Source/Common/Copiloto/ChatView.h"
+#include "../Source/Copiloto/ChatView.h"
 
 using namespace orbita::copiloto;
 

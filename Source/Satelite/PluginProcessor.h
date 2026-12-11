@@ -17,8 +17,8 @@
 #include "Modules/MixModule.h"
 #include "Assistant.h"
 #include "Modules/LowModule.h"
-#include "../Common/Copiloto/Copiloto.h"
-#include "../Common/Copiloto/ApvtsCatalog.h"
+#include "../Copiloto/Copiloto.h"
+#include "../Copiloto/ApvtsCatalog.h"
 #include <map>
 
 //==============================================================================
@@ -135,7 +135,7 @@ public:
     void tick();   // trabajo del hilo de mensajes (lo llama el timer; público para los tests)
 
     // COPILOTO (Etapa 3, opcional): chat con Claude que ve toda la Red y decide parámetros de cualquier
-    // instancia. Se crea recién cuando se abre la pestaña; sin API key no hace nada.
+    // instancia. Se crea recién cuando se abre la pestaña; sin clave configurada no hace nada.
     orbita::copiloto::Engine& getCopiloto();
     juce::String copilotoContext() const;
     std::vector<orbita::copiloto::ParamInfo> copilotoCatalog();

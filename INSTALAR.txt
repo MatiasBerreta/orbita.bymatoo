@@ -2,12 +2,13 @@ ORBITA.BYMATOO - Instalacion en Windows (Ableton Live 12)
 ==========================================================
 
 1. Cerra Ableton.
-2. Copia la carpeta "APOGEO_BYMATOO.vst3" (la carpeta entera) en:
+2. Copia las carpetas "APOGEO_BYMATOO.vst3" y "SATELITE_BYMATOO.vst3" (enteras) en:
        C:\Program Files\Common Files\VST3
 3. Abri Ableton > Settings (Ctrl + ,) > Plug-Ins:
        - Activa "Use VST3 Plug-In System Folders"
        - Toca "Rescan"
-4. En el Browser: Plug-Ins > VST3 > Matoo > APOGEO.BYMATOO
+4. En el Browser: Plug-Ins > VST3 > Matoo > APOGEO.BYMATOO (mastering) y
+   SATELITE.BYMATOO (mezcla: ver SATELITE-INSTALAR.txt).
 
 
 APOGEO 1.0 - Mastering automatico
@@ -58,3 +59,19 @@ Notas
 - El modo automatico no cambia el arreglo ni los sonidos: corrige balance tonal, dinamica,
   imagen estereo y loudness, de forma suave para respetar tu mezcla.
 - DESHACER / REHACER arriba guardan cada cambio que hagas en el plugin.
+
+
+COPILOTO - Asistente de IA (OPCIONAL)
+=====================================
+Los dos plugins funcionan completos SIN esto: sin API key, sin internet y sin avisos.
+COPILOTO es un chat con Claude: le pedis cambios en castellano y ajusta los parametros.
+
+- APOGEO: boton COPILOTO arriba. SATELITE: pestana COPILOTO (ve todos los canales y buses).
+- CONFIGURAR: pega tu API key de Claude (console.anthropic.com, se cobra por uso),
+  elegi modelo (Opus 5.5 recomendado) y GUARDAR. La key queda solo en tu usuario de
+  Windows (%APPDATA%\ORBITA\copiloto.json), nunca en el proyecto de Ableton.
+- Ejemplos: "mas fuerte para club sin perder el kick", "que el bajo protagonice en el
+  drop", "voz mas al frente", "por que el PLR me da tan bajo?".
+- Cada cambio pasa por limites de seguridad (EQ +-6 dB, techo nunca sobre -0,1 dBTP,
+  maximo 6 dB por pedido) y te muestra el antes y el despues. DESHACER lo vuelve atras.
+- COPILOTO lee las mediciones y el analisis del plugin: no escucha el audio.

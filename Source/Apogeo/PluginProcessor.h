@@ -14,8 +14,8 @@
 #include "../Common/Stereo.h"
 #include "../Common/Analyzer.h"
 #include "../Common/Output.h"
-#include "../Common/Copiloto/Copiloto.h"
-#include "../Common/Copiloto/ApvtsCatalog.h"
+#include "../Copiloto/Copiloto.h"
+#include "../Copiloto/ApvtsCatalog.h"
 
 namespace apogeo
 {

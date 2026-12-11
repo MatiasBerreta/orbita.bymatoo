@@ -17,7 +17,7 @@ Suite de mezcla y mastering con asistente de IA, para Ableton Live 12 (VST3, Win
 2. **Latencia estable**: la cadena reporta una sola latencia a Ableton. Prender o apagar módulos no la cambia (la saturación y el estéreo corren siempre, el dry va retrasado igual); solo cambia al pasar la EQ a fase lineal o al activar la multibanda, que son decisiones de setup, no de automatización.
 3. **Seguridad**: cada parámetro que toque el modo automático o la IA pasa por límites (por ejemplo, ninguna banda de EQ automática mueve más de ±6 dB, el limitador nunca baja de techo −0,1 dBTP).
 4. **Respetar el tema**: el modo automático corrige problemas y acerca a la curva objetivo con moderación; no cambia la producción.
-5. **La IA es opcional**: APOGEO y SATELITE funcionan al 100 % sin IA, sin API key y sin internet: ANALIZAR, los AUTO de cada módulo, el balance y los pedidos en texto de SATELITE corren dentro del plugin. Sin clave ni conexión no aparece ningún aviso ni error; COPILOTO solo se activa si el usuario lo configura. El chequeo `tools/check-offline.sh` (workflow *Plugins sin IA ni internet*) falla si el código de los plugins usa red, pide una clave o abre ventanas emergentes.
+5. **La IA es opcional**: APOGEO y SATELITE funcionan al 100 % sin IA, sin API key y sin internet: ANALIZAR, los AUTO de cada módulo, el balance y los pedidos en texto de SATELITE corren dentro del plugin. Sin clave ni conexión no aparece ningún aviso ni error; COPILOTO solo se activa si el usuario lo configura. El chequeo `tools/check-offline.sh` (workflow *Plugins sin IA ni internet*) falla si el código de los plugins usa red, pide una clave o abre ventanas emergentes. COPILOTO vive aparte, en `Source/Copiloto`: su único código de red es el transporte HTTPS, y el chat se crea recién cuando el usuario lo abre (el chequeo también lo verifica).
 
 ## APOGEO · cadena de señal
 
@@ -75,7 +75,7 @@ SATELITE funciona en dos modos:
 
 COPILOTO puede subir o bajar el volumen de cualquier canal o bus ("bajá un poco el hat", "subí el lead en el drop"), siempre dentro de límites y con deshacer.
 
-**Etapa 3 · COPILOTO** (API de Claude con tu API key, en un hilo aparte; propone cambios de parámetros con límites, explica, y se deshace con un clic).
+**Etapa 3 · COPILOTO** (lista, opcional): API de Claude con tu API key, en un hilo aparte; decide cambios de parámetros con límites, explica el antes y después, y se deshace con un clic. Detalle en [`COPILOTO.md`](COPILOTO.md).
 
 ## Limitaciones conocidas (honestas)
 

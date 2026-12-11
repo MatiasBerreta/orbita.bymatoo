@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Components.h"
-#include "../../Common/Copiloto/ChatView.h"
+#include "../../Copiloto/ChatView.h"
 
 namespace satelite::ui
 {
