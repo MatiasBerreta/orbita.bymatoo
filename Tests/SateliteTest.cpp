@@ -1746,7 +1746,8 @@ int main()
             const auto f1 = faders();
             const float after = songPeak();
             printRow ("Analizar", f0, f1, -6.0f, after);
-            CHECK (done, "Analizar pide el ajuste de picos al terminar");
+            CHECK (done, "Analizar pide el ajuste de picos al terminar (estado %d, ajuste %d, avisos %d: %s)", (int) C[BASS]->analyzeState.load(),
+                   C[0]->network->peakBusy.load(), C[BASS]->peakReportLog.size(), C[BASS]->peakReportLog.joinIntoString (" | ").toRawUTF8());
             CHECK (std::fabs (after + 6.0f) <= 0.5f, "despues de Analizar el master queda en -6 dBFS (%.2f)", after);
         }
 
@@ -1769,8 +1770,10 @@ int main()
             int orig = 0;
             for (auto& c : C) orig += c->countOrigin (kOrigUser) + c->countOrigin (kOrigPeak);
             CHECK (orig == 0, "reabrir: ningun cambio tuyo ni de picos inventado (%d)", orig);
+            const float first = songPeak();   // primera pasada: los procesos adaptativos de cada canal arrancan de cero
             const float after = songPeak();
-            CHECK (std::fabs (after + 6.0f) <= 0.5f && faders() == f0, "reabrir y tocar el tema: el master sigue en -6 dBFS (%.2f) y nada se movio", after);
+            CHECK (std::fabs (after + 6.0f) <= 0.5f && faders() == f0, "reabrir y tocar el tema: el master sigue en -6 dBFS (%.2f; primera pasada %.2f) y nada se movio", after, first);
+            CHECK (std::fabs (C[0]->network->masterPeakDb.load() - after) < 0.3f, "reabrir: lo que muestra el Main coincide con el master real (%.1f)", C[0]->network->masterPeakDb.load());
             auto r = C[PAD]->agentSubmit (juce::String::fromUTF8 ("sub\xc3\xad 3 dB el pad"));
             bool done = false;
             for (double s = 0; s < 60.0 && ! done; s += 0.5) { play (0.5); done = C[PAD]->agentLast().finished && C[0]->network->peakBusy.load() == 0; }

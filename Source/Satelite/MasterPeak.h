@@ -36,7 +36,7 @@ struct MasterPeaks
         auto it = segs.find (seg);
         if (it == segs.end()) { segs[seg] = { peakDb, true }; return; }
         auto& s = it->second;
-        if (s.fresh) { s.peak = std::max (s.peak, peakDb); return; }
+        if (s.fresh) { s.peak = peakDb; return; }   // la última pasada: la mezcla como está ahora
         if (s.peak > -90.0f && peakDb > -90.0f) diffs.push_back (peakDb - s.peak);
         s.peak = peakDb;
         s.fresh = true;
