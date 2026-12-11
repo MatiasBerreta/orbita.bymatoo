@@ -22,6 +22,25 @@ Uso
    el nivel que sale) y despues el balance entre canales y buses.
 5. FUERZA: cuanto se acerca el balance al objetivo (70 % = respeta bastante tu mezcla).
 6. DESHACER: vuelve atras el ultimo cambio automatico, en todas las instancias a la vez.
+7. Pedidos: en la pestaña RED escribi lo que queres, por ejemplo
+       "baja un poco el hat"   "subi el lead en el drop"   "mutea las voces"
+   y apreta Enter. Se deshace igual que lo demas.
+
+Pestañas
+--------
+ENTRADA   trim, gain staging y polaridad
+LIMPIEZA  high-pass, low-pass y gate
+EQ        4 bandas M/S, EQ dinamica, anti-choque entre buses, resonancias
+DINAMICA  compresor (paralela), transientes, multibanda, clipper
+COLOR     de-esser y saturacion (cinta, valvula, transistor)
+ESTEREO   paneo, ancho y correlacion
+ESPACIO   reverb y delay al BPM, pre-delay, ducking de colas
+GRAVES    ducking bajo/kick y musica/voz, fase kick-bajo, graves en mono, tonalidad
+MEZCLA    rider de volumen, secciones drop/break, salida, A/B igualado, referencia
+
+Cada pestaña tiene un boton AUTO que ajusta solo ese modulo.
+Referencia: en el Mix Bus, mandá un tema de referencia al sidechain de SATELITE, prendé
+REFERENCIA y dale play: ves la diferencia de tono por octava. IGUALAR TONO acerca la mitad.
 
 Nota: todas las instancias tienen que estar en el mismo Ableton. Si una instancia no aparece,
 fijate que la pista no este congelada ni desactivada.

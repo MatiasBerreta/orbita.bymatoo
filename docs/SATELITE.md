@@ -36,7 +36,7 @@ El tipo se adivina del nombre de la pista (kick, bass, hat, vox, lead, pad...) y
 ## Cadena de señal (una instancia)
 
 ```
-Entrada ─► 1 ENTRADA ─► 2 LIMPIEZA ─► 3 EQ ─► 4 DINÁMICA ─► 5 GRAVES ─► 6 COLOR ─► 7 ESTÉREO ─► 8 ESPACIO ─► 9 RIDER ─► FADER ─► Salida
+Entrada ─► 1 ENTRADA ─► 2 LIMPIEZA ─► 3 EQ ─► de-esser ─► 4 DINÁMICA ─► 6 saturación ─► 7 ESTÉREO ─► 5 GRAVES ─► 9 RIDER ─► 8 ESPACIO ─► 9 SALIDA/A-B ─► FADER ─► Salida
               │                                                                                                   │
               └──── medición de entrada (loudness, pico, espectro) ──► Red ◄── medición de salida ◄────────────────┘
 ```
@@ -48,10 +48,10 @@ Entrada ─► 1 ENTRADA ─► 2 LIMPIEZA ─► 3 EQ ─► 4 DINÁMICA ─►
 | 3 | EQ | 4 bandas con M/S, EQ dinámica, **anti-choque entre buses** (corta solo cuando hay conflicto con otro bus prioritario), supresor de resonancias automático |
 | 4 | Dinámica | Compresor adaptado al tipo, multibanda de 3 bandas (por ejemplo, solo el sub del bajo), paralela estilo New York en drums, transient shaper (ataque/sustain), clipper suave en drums |
 | 5 | Graves | Ducking bajo vs kick y música vs voz (sidechain o groove aprendido), chequeo y corrección de fase/polaridad kick-bajo, graves en mono, tonalidad del tema y afinación del kick |
-| 6 | Color | Saturación por bus (cinta / válvula / transistor) con oversampling, de-esser en voz |
-| 7 | Estéreo | Paneo, ancho, M/S, graves en mono por debajo de una frecuencia |
-| 8 | Espacio | Envío interno a reverb y delay: delays sincronizados al BPM, pre-delay, EQ en la reverb (sin graves), ducking de las colas, planos de profundidad |
-| 9 | Rider y mix bus | Riding automático de volumen (voz y leads parejos), secciones intro/break/drop con ajustes por sección, en el Mix Bus: glue, headroom final con picos cerca de −6 dBFS, antes/después a igual volumen, referencia opcional |
+| 6 | Color | De-esser dinámico en voz (antes del compresor, detección relativa: no depende del volumen), saturación cinta / válvula / transistor con antialiasing por antiderivada (sin sobremuestreo), tono y compensación de nivel |
+| 7 | Estéreo | Paneo (ley de balance), ancho M/S 0–200 %, correlación de entrada y salida, reparto automático de pistas hermanas (por ejemplo, percusiones a −40 / +40); va antes de GRAVES, así el mono de graves corrige lo que abra el ancho |
+| 8 | Espacio | Reverb interna (FDN de 8 líneas) y delay sincronizado al BPM (1/32 a 1/2, puntillo y tresillo, ping-pong), pre-delay libre o sincronizado, EQ del retorno sin graves, ducking de colas, planos de profundidad (voz adelante, synths al medio, pads y FX al fondo; kick y bajo secos) |
+| 9 | Mezcla | Rider de volumen (voz y leads), secciones (con kick = drop, sin kick = intro/break) con volumen y espacio propios, salida con headroom del Mix Bus a −6 dBFS, A/B contra el original con loudness igualado, referencia por sidechain (diferencia de tono por octava e “igualar tono” suave), **pedidos en texto** para subir, bajar o mutear cualquier canal |
 | — | Analizar | Un botón que analiza todas las instancias a la vez y ajusta todo; cada parámetro sigue siendo manual |
 
 ## Balance automático
@@ -77,10 +77,25 @@ Cada tipo tiene un nivel objetivo relativo al kick (en LU de loudness activo):
 - **Fuerza** (0–100 %) mezcla entre tu balance y el objetivo: el plugin respeta tu mezcla.
 - Seguridad: ningún paso mueve un fader más de ±6 dB, y el rango automático es −30..+6 dB.
 
+## Pedidos en texto
+
+En la pestaña RED hay una caja para pedir cambios en castellano. Se aplican con deshacer:
+
+| Pedido | Qué hace |
+|---|---|
+| “bajá un poco el hat” | fader del hat −2 dB (“un poquito” 1 dB, “bastante” 3 dB, “mucho” 5 dB, o “3 dB”) |
+| “subí el lead en el drop” | volumen del lead en el drop +2 dB (prende Secciones) |
+| “bajá 3 dB el pad en el break” | volumen del pad en los breaks −3 dB |
+| “muteá las voces” / “desmuteá el kick” | mute |
+
+El destino se busca primero por el nombre de la pista y después por el tipo (hat, bajo, voz, lead, pad, synth, fx, clap, kick).
+La función (`Source/Satelite/Assistant.h`) es pura y queda lista para conectarla a una IA externa.
+
 ## Latencia
 
-Todo en fase mínima: **0 muestras** salvo el oversampling de la saturación y el clipper, que
-suman una latencia fija y siempre reportada a Ableton (no cambia al prender o apagar módulos).
+**0 muestras** en toda la cadena: los filtros son de fase mínima, el clipper y la saturación usan
+antialiasing por antiderivada (ADAA) en lugar de sobremuestreo. La reverb y el delay reportan una
+cola de 12 s a Ableton (para congelar y exportar).
 
 ## Orden de construcción
 
@@ -103,3 +118,5 @@ interfaz y **pluginval** en strictness 10, y después commit y push.
   funciona sola. En Ableton Live 12 por defecto comparten proceso.
 - Una pista desactivada sigue figurando en la Red hasta que se borra el plugin; se marca como inactiva
   si deja de procesar audio.
+- Las secciones se detectan por el kick (un tema sin kick en la Red no cambia de sección).
+- La referencia y el ducking “Sidechain de Ableton” usan la misma entrada de sidechain.

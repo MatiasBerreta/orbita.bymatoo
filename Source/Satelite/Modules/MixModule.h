@@ -52,7 +52,8 @@ public:
         hp[0].c = hp[1].c = c;
         gainSmooth = 1.0 - std::exp (-1.0 / (0.3 * sr));
         fade = 1.0 - std::exp (-1.0 / (0.02 * sr));
-        outNowDb = outGain() + sectionTargetDb();
+        outNowDb = outGain(); secNowDb = sectionTargetDb();
+        outSmooth = 1.0 - std::exp (-1.0 / (0.03 * sr));
         abAmt = ab.on() ? 1.0 : 0.0;
         prePeak.store (0.0f);
     }
@@ -113,23 +114,25 @@ public:
         for (int c = 0; c < numCh; ++c) for (int i = 0; i < n; ++i) pk = std::fmax (pk, std::fabs (x[c][i]));
         prePeak.store (pk);
 
-        const double tgt = outGain() + sectionTargetDb();
-        if (std::fabs (tgt - outNowDb) > 1.0e-4)
+        // salida: 30 ms (perilla); sección: 300 ms (el cambio de drop a break se siente como un fader)
+        const double oT = outGain(), sT = sectionTargetDb();
+        if (std::fabs (oT - outNowDb) > 1.0e-4 || std::fabs (sT - secNowDb) > 1.0e-4)
         {
             for (int i = 0; i < n; ++i)
             {
-                outNowDb += gainSmooth * (tgt - outNowDb);
-                const float g = (float) dsp::dbToLin (outNowDb);
+                outNowDb += outSmooth * (oT - outNowDb);
+                secNowDb += gainSmooth * (sT - secNowDb);
+                const float g = (float) dsp::dbToLin (outNowDb + secNowDb);
                 for (int c = 0; c < numCh; ++c) x[c][i] *= g;
             }
         }
         else
         {
-            outNowDb = tgt;
-            if (std::fabs (tgt) > 1.0e-6)
-                for (int c = 0; c < numCh; ++c) juce::FloatVectorOperations::multiply (x[c], (float) dsp::dbToLin (tgt), n);
+            outNowDb = oT; secNowDb = sT;
+            if (std::fabs (oT + sT) > 1.0e-6)
+                for (int c = 0; c < numCh; ++c) juce::FloatVectorOperations::multiply (x[c], (float) dsp::dbToLin (oT + sT), n);
         }
-        sectionGainNow.store ((float) (outNowDb - outGain()));
+        sectionGainNow.store ((float) secNowDb);
 
         // A/B: el original, con el loudness igualado al procesado
         const double abT = ab.on() ? 1.0 : 0.0;
@@ -186,6 +189,6 @@ private:
     std::array<dsp::Biquad, 2> hp {};
     bool dryOk = false;
     double sr = 48000.0, shortCoef = 0.99, longCoef = 0.999, shortPow = 0.0, longDb = -100.0, rideDb = 0.0, rdAmt = 0.0;
-    double gainSmooth = 0.001, fade = 0.001, outNowDb = 0.0, abAmt = 0.0;
+    double gainSmooth = 0.001, outSmooth = 0.01, fade = 0.001, outNowDb = 0.0, secNowDb = 0.0, abAmt = 0.0;
 };
 } // namespace satelite
