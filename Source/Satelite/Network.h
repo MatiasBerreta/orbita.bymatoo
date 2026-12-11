@@ -18,12 +18,31 @@ constexpr int kMaxSlots = 64;
 constexpr int kBands = 32;           // bandas de espectro (tercios de octava aprox., 25 Hz .. 20 kHz)
 constexpr float kNoCmd = -1000.0f;   // "sin orden pendiente"
 
+// Origen de cada cambio de parámetro: así el plugin nunca confunde sus propios cambios con los del productor.
+enum Origin : int { kOrigUser = 0, kOrigAi, kOrigAuto, kOrigHost, kOrigUndo };
+inline const char* originName (int o)
+{
+    switch (o)
+    {
+        case kOrigUser: return "productor";
+        case kOrigAi:   return "IA";
+        case kOrigAuto: return "automatico";
+        case kOrigHost: return "Ableton (carga)";
+        case kOrigUndo: return "deshacer";
+        default:        return "?";
+    }
+}
+
+// Orden para una instancia: parámetro, valor y quién la manda
+struct Cmd { juce::String id; float value = 0.0f; int origin = kOrigAuto; };
+
 inline float bandCentreHz (int b) { return 25.0f * std::pow (2.0f, (float) b * (std::log2 (20000.0f / 25.0f) / (float) (kBands - 1))); }
 
 struct Slot
 {
     std::atomic<bool> used { false };
     std::atomic<juce::uint32> serial { 0 };          // cambia cada vez que el lugar se reasigna
+    std::atomic<juce::uint32> uid { 0 };             // ID estable de la instancia (se guarda en el proyecto)
 
     // identidad (el nombre solo se toca desde el hilo de mensajes)
     std::atomic<int> level { kCanal }, type { kOtro }, group { kNinguno };
@@ -38,6 +57,11 @@ struct Slot
     std::array<std::atomic<float>, kBands> spectrum {};       // dB por banda, promedio largo (salida estimada)
     std::array<std::atomic<float>, kBands> liveSpectrum {};   // dB por banda, en vivo (~300 ms)
     std::atomic<double> lastAudioMs { 0.0 };     // último bloque de audio procesado
+    std::atomic<long long> samplesDone { 0 };    // muestras procesadas (reloj de audio, para verificar cambios)
+    std::atomic<float> gainDb { -100.0f };       // ganancia del canal ahora: corto plazo de salida - corto plazo de entrada
+    std::atomic<float> outPeakDb { -100.0f };    // pico de salida reciente (retención 1,5 s)
+    std::atomic<int> section { 0 };              // sección que suena (MixModule::kSec...)
+    std::atomic<int> measuredSection { 0 };      // sección donde se midió el último análisis
 
     // parámetros publicados
     std::atomic<float> faderDb { 0.0f }, trimDb { 0.0f };
@@ -47,7 +71,7 @@ struct Slot
 
     // órdenes de otras instancias: (id de parámetro, valor). La dueña las aplica en su hilo de mensajes.
     std::mutex cmdMutex;
-    std::vector<std::pair<juce::String, float>> cmds;
+    std::vector<Cmd> cmds;
     std::atomic<int> numCmds { 0 };
 
     std::array<std::atomic<float>, 12> chroma {};   // perfil de notas (para la tonalidad)
@@ -101,6 +125,7 @@ public:
                 s.serial.fetch_add (1);
                 s.activeLufs = -100.0f; s.shortTermOut = -100.0f; s.peakInDb = -100.0f; s.meterDb = -100.0f;
                 s.activeSeconds = 0.0f; s.faderDb = 0.0f; s.trimDb = 0.0f; s.muted = false;
+                s.uid = 0; s.samplesDone = 0; s.gainDb = -100.0f; s.outPeakDb = -100.0f; s.section = 0; s.measuredSection = 0;
                 { std::lock_guard<std::mutex> cl (s.cmdMutex); s.cmds.clear(); s.numCmds = 0; }
                 { std::lock_guard<std::mutex> pl (s.paramsMutex); s.params.clear(); }
                 for (auto& b : s.spectrum) b.store (-100.0f);
@@ -135,6 +160,22 @@ public:
     }
 
     // Busca una instancia por nombre (sin mayúsculas, coincidencia parcial). -1 si no hay.
+    // Lugar de la instancia con ese ID estable (-1 si no está abierta)
+    int findByUid (juce::uint32 uid) const
+    {
+        if (uid == 0) return -1;
+        for (int i = 0; i < kMaxSlots; ++i)
+            if (slots[(size_t) i].used.load() && slots[(size_t) i].uid.load() == uid) return i;
+        return -1;
+    }
+
+    bool uidInUse (juce::uint32 uid, int exceptSlot) const
+    {
+        for (int i = 0; i < kMaxSlots; ++i)
+            if (i != exceptSlot && slots[(size_t) i].used.load() && slots[(size_t) i].uid.load() == uid) return true;
+        return false;
+    }
+
     int findByName (const juce::String& query) const
     {
         const auto q = query.trim().toLowerCase();
@@ -151,21 +192,21 @@ public:
     }
 
     // ---------------------------------------------------------------- órdenes
-    void send (int i, const juce::String& paramId, float value)
+    void send (int i, const juce::String& paramId, float value, int origin)
     {
         if (i < 0 || i >= kMaxSlots) return;
         auto& s = slots[(size_t) i];
         std::lock_guard<std::mutex> lk (s.cmdMutex);
         for (auto& c : s.cmds)
-            if (c.first == paramId) { c.second = value; return; }
-        s.cmds.push_back ({ paramId, value });
+            if (c.id == paramId) { c.value = value; c.origin = origin; return; }
+        s.cmds.push_back ({ paramId, value, origin });
         s.numCmds = (int) s.cmds.size();
     }
 
-    std::vector<std::pair<juce::String, float>> takeCommands (int i)
+    std::vector<Cmd> takeCommands (int i)
     {
         auto& s = slots[(size_t) i];
-        std::vector<std::pair<juce::String, float>> v;
+        std::vector<Cmd> v;
         if (s.numCmds.load() == 0) return v;
         std::lock_guard<std::mutex> lk (s.cmdMutex);
         v.swap (s.cmds);
@@ -213,10 +254,46 @@ public:
             {
                 auto& sl = slots[(size_t) e.slot];
                 if (! sl.used.load() || sl.serial.load() != e.serial) continue;
-                for (auto& v : e.values) send (e.slot, v.first, v.second);
+                for (auto& v : e.values) send (e.slot, v.first, v.second, kOrigUndo);
             }
         return undone.back().label;
     }
+
+    // Deshace un pedido completo (todas las fotos de ese grupo), aunque después haya habido otros cambios.
+    juce::String undoGroup (juce::uint32 g)
+    {
+        if (g == 0) return {};
+        std::vector<Snapshot> undone;
+        {
+            std::lock_guard<std::mutex> lk (historyMutex);
+            for (int k = (int) history.size() - 1; k >= 0; --k)
+                if (history[(size_t) k].group == g)
+                {
+                    undone.push_back (std::move (history[(size_t) k]));
+                    history.erase (history.begin() + k);
+                }
+            if (undone.empty()) return {};
+            ++historyVersion;
+        }
+        for (auto& s : undone)   // de la más nueva a la más vieja: queda el valor más antiguo
+            for (auto& e : s.entries)
+            {
+                auto& sl = slots[(size_t) e.slot];
+                if (! sl.used.load() || sl.serial.load() != e.serial) continue;
+                for (auto& v : e.values) send (e.slot, v.first, v.second, kOrigUndo);
+            }
+        return undone.back().label;
+    }
+
+    bool hasGroup (juce::uint32 g)
+    {
+        std::lock_guard<std::mutex> lk (historyMutex);
+        for (auto& s : history) if (s.group == g) return true;
+        return false;
+    }
+
+    // Grupo nuevo para un pedido (los análisis usan su número de serie, que es chico)
+    juce::uint32 newRequestGroup() { return 0x40000000u | (juce::uint32) ((++requestCounter) & 0x3fffffff); }
 
     std::vector<juce::String> historyLabels()
     {
@@ -233,5 +310,6 @@ private:
     std::mutex claimMutex, historyMutex;
     std::vector<Snapshot> history;
     std::atomic<int> historyVersion { 0 };
+    std::atomic<int> requestCounter { 0 };
 };
 } // namespace satelite

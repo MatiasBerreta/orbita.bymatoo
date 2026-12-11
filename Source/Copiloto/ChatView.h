@@ -51,7 +51,10 @@ public:
             a.append (l.text, font (14.0f), col);
             if (! l.changes.empty())
             {
-                a.append (l.undone ? utf ("\n\nCAMBIOS (DESHECHOS)\n") : utf ("\n\nCAMBIOS\n"), font (11.5f, true), l.undone ? pal.dim : pal.accent);
+                const juce::String head = l.awaitingApproval ? utf ("\n\nPLAN (esperando tu OK: APLICAR o CANCELAR)\n")
+                                        : ! l.applied ? utf ("\n\nPLAN (cancelado)\n")
+                                        : l.undone ? utf ("\n\nCAMBIOS (DESHECHOS)\n") : utf ("\n\nCAMBIOS\n");
+                a.append (head, font (11.5f, true), l.undone || ! l.applied ? pal.dim : (l.awaitingApproval ? pal.warn : pal.accent));
                 for (auto& c : l.changes)
                 {
                     const auto c1 = l.undone ? pal.dim : pal.text;
@@ -65,6 +68,12 @@ public:
             for (auto& r : l.rejected)
                 a.append ((l.changes.empty() ? "\n\n" : "\n") + utf ("No aplicado: ") + (r.target.isNotEmpty() ? r.target + "/" : juce::String()) + r.id + " (" + r.why + ")",
                           font (12.0f), pal.warn);
+            if (! l.details.isEmpty())
+            {
+                a.append (utf ("\n\nVERIFICACI\xc3\x93N\n"), font (11.5f, true), pal.accent);
+                for (auto& d : l.details)
+                    a.append (d + "\n", font (12.5f), d.startsWith ("FALLA") || d.startsWith ("No ") || d.startsWith ("Ojo") ? pal.warn : pal.text);
+            }
             y = addItem (a, y, width, l.kind == Line::user || l.kind == Line::assistant,
                          l.kind == Line::user ? pal.panelHi : pal.panel);
         }
@@ -141,7 +150,14 @@ public:
         undoBtn.onClick = [this] { engine.undo(); };
         newBtn.onClick = [this] { engine.newChat(); };
         configBtn.onClick = [this] { showConfig (! configOpen); };
+        approveBtn.onClick = [this] { engine.decide (true); };
+        rejectBtn.onClick = [this] { engine.decide (false); };
         for (auto* b : { &sendBtn, &undoBtn, &newBtn, &configBtn }) addAndMakeVisible (b);
+        addChildComponent (approveBtn);
+        addChildComponent (rejectBtn);
+        confirmBox.setButtonText (utf ("Confirmar antes de aplicar: mostrar el plan y esperar mi OK"));
+        confirmBox.setColour (juce::ToggleButton::textColourId, pal.text);
+        confirmBox.setColour (juce::ToggleButton::tickColourId, pal.accent);
 
         // configuración
         keyEd.setPasswordCharacter ((juce::juce_wchar) 0x2022);
@@ -155,7 +171,7 @@ public:
         effortBox.addItem ("Profundo", 3);
         saveBtn.onClick = [this] { saveConfig(); };
         cancelBtn.onClick = [this] { showConfig (false); };
-        for (auto* c : std::initializer_list<juce::Component*> { &keyEd, &modelBox, &effortBox, &saveBtn, &cancelBtn })
+        for (auto* c : std::initializer_list<juce::Component*> { &keyEd, &modelBox, &effortBox, &confirmBox, &saveBtn, &cancelBtn })
             addChildComponent (c);
 
         engine.onChange = [this] { refresh (true); };
@@ -207,11 +223,16 @@ public:
         statusArea = top.reduced (4, 0);
         auto bottom = r.removeFromBottom (40);
         sendBtn.setBounds (bottom.removeFromRight (110).reduced (2, 4));
+        if (engine.hasPendingApproval())
+        {
+            rejectBtn.setBounds (bottom.removeFromRight (110).reduced (2, 4));
+            approveBtn.setBounds (bottom.removeFromRight (110).reduced (2, 4));
+        }
         input.setBounds (bottom.reduced (2, 4));
         view.setBounds (r.reduced (2, 6));
         relayout (false);
 
-        configArea = getLocalBounds().withSizeKeepingCentre (juce::jmin (520, getWidth() - 20), 330);
+        configArea = getLocalBounds().withSizeKeepingCentre (juce::jmin (520, getWidth() - 20), 370);
         auto c = configArea.reduced (16, 0);
         c.removeFromTop (64);
         keyEd.setBounds (c.removeFromTop (30));
@@ -219,7 +240,9 @@ public:
         modelBox.setBounds (c.removeFromTop (28));
         c.removeFromTop (28);
         effortBox.setBounds (c.removeFromTop (28).withWidth (200));
-        c.removeFromTop (14);
+        c.removeFromTop (10);
+        confirmBox.setBounds (c.removeFromTop (26));
+        c.removeFromTop (8);
         auto row = c.removeFromTop (30);
         saveBtn.setBounds (row.removeFromLeft (120));
         row.removeFromLeft (8);
@@ -235,8 +258,9 @@ public:
             keyEd.setText (s.apiKey, false);
             modelBox.setSelectedId (s.model == "claude-sonnet-5-5" ? 2 : s.model == "claude-haiku-5-5" ? 3 : 1, juce::dontSendNotification);
             effortBox.setSelectedId (s.effort == "low" ? 1 : s.effort == "high" ? 3 : 2, juce::dontSendNotification);
+            confirmBox.setToggleState (s.confirm, juce::dontSendNotification);
         }
-        for (auto* c : std::initializer_list<juce::Component*> { &keyEd, &modelBox, &effortBox, &saveBtn, &cancelBtn })
+        for (auto* c : std::initializer_list<juce::Component*> { &keyEd, &modelBox, &effortBox, &confirmBox, &saveBtn, &cancelBtn })
             c->setVisible (open);
         // los hijos se pintan encima del fondo: con la configuración abierta se esconde la charla
         for (auto* c : std::initializer_list<juce::Component*> { &view, &input, &sendBtn, &undoBtn, &newBtn })
@@ -272,6 +296,7 @@ private:
         s.model = m == 2 ? "claude-sonnet-5-5" : m == 3 ? "claude-haiku-5-5" : "claude-opus-5-5";
         const int e = effortBox.getSelectedId();
         s.effort = e == 1 ? "low" : e == 3 ? "high" : "medium";
+        s.confirm = confirmBox.getToggleState();
         engine.saveSettings (s);
         showConfig (false);
     }
@@ -292,6 +317,8 @@ private:
         sendBtn.setButtonText (busy ? "..." : "ENVIAR");
         undoBtn.setEnabled (! busy && engine.canUndo());
         newBtn.setEnabled (! busy);
+        const bool pending = engine.hasPendingApproval() && ! configOpen;
+        if (pending != approveBtn.isVisible()) { approveBtn.setVisible (pending); rejectBtn.setVisible (pending); resized(); }
         repaint();
     }
 
@@ -311,7 +338,8 @@ private:
     juce::TextEditor input, keyEd;
     juce::ComboBox modelBox, effortBox;
     juce::TextButton sendBtn { "ENVIAR" }, undoBtn { "DESHACER" }, newBtn { "CHARLA NUEVA" }, configBtn { "CONFIGURAR" },
-                     saveBtn { "GUARDAR" }, cancelBtn { "CANCELAR" };
+                     saveBtn { "GUARDAR" }, cancelBtn { "CANCELAR" }, approveBtn { "APLICAR" }, rejectBtn { "CANCELAR" };
+    juce::ToggleButton confirmBox;
     juce::Rectangle<int> statusArea, configArea;
     bool configOpen = false;
 };

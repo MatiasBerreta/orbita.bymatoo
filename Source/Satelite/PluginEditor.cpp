@@ -179,7 +179,7 @@ void SateliteEditor::paint (juce::Graphics& g)
     g.setColour (C::textDim);
     g.setFont (font (11.0f, false));
     g.drawText (status, statusArea, juce::Justification::centredLeft);
-    g.drawText ("Red: " + juce::String ((int) proc.network->usedSlots().size()) + " instancias  -  latencia "
+    g.drawText ("ID " + proc.getUidText() + "  -  Red: " + juce::String ((int) proc.network->usedSlots().size()) + " instancias  -  latencia "
                     + juce::String (proc.getLatencySamples()),
                 statusArea, juce::Justification::centredRight);
 }

@@ -23,6 +23,7 @@ struct Settings
     juce::String apiKey;
     juce::String model { "claude-opus-5-5" };
     juce::String effort { "medium" };   // low / medium / high
+    bool confirm = false;                // mostrar el plan y esperar el OK antes de aplicar
 
     static juce::File file()
     {
@@ -42,6 +43,7 @@ struct Settings
                 s.apiKey = o->getProperty ("api_key").toString().trim();
                 if (o->hasProperty ("model"))  s.model  = o->getProperty ("model").toString();
                 if (o->hasProperty ("effort")) s.effort = o->getProperty ("effort").toString();
+                if (o->hasProperty ("confirmar")) s.confirm = (bool) o->getProperty ("confirmar");
             }
         }
         if (s.apiKey.isEmpty())
@@ -55,6 +57,7 @@ struct Settings
         o->setProperty ("api_key", apiKey.trim());
         o->setProperty ("model", model);
         o->setProperty ("effort", effort);
+        o->setProperty ("confirmar", confirm);
         const auto f = file();
         f.getParentDirectory().createDirectory();
         return f.replaceWithText (juce::JSON::toString (juce::var (o)));
@@ -297,13 +300,16 @@ inline juce::var message (const char* role, const juce::Array<juce::var>& conten
     return juce::var (o);
 }
 
-inline juce::String buildRequestBody (const Settings& s, const juce::String& system, const juce::Array<juce::var>& messages)
+// tools: herramientas propias del plugin (si no es un arreglo, va la herramienta genérica aplicar_cambios)
+inline juce::String buildRequestBody (const Settings& s, const juce::String& system, const juce::Array<juce::var>& messages,
+                                      const juce::var& tools = {})
 {
     auto* body = new juce::DynamicObject();
     body->setProperty ("model", s.model);
     body->setProperty ("max_tokens", 16000);
     body->setProperty ("system", system);
-    body->setProperty ("tools", juce::Array<juce::var> { toolDefinition() });
+    if (tools.isArray()) body->setProperty ("tools", tools);
+    else body->setProperty ("tools", juce::Array<juce::var> { toolDefinition() });
     auto* tc = new juce::DynamicObject();
     tc->setProperty ("type", "auto");
     body->setProperty ("tool_choice", juce::var (tc));
@@ -321,8 +327,12 @@ inline juce::String buildRequestBody (const Settings& s, const juce::String& sys
 
 //==============================================================================
 // Respuesta de la API
+struct ToolUse { juce::String id, name; juce::var input; };
+
 struct Reply
 {
+    juce::String raw;               // respuesta cruda de la API (para el log)
+    std::vector<ToolUse> toolUses;  // todas las llamadas a herramientas, en orden
     bool ok = false;
     juce::String error;             // para mostrar (si !ok)
     juce::var assistantContent;     // content tal cual (se devuelve igual en el próximo pedido)
@@ -359,6 +369,7 @@ inline juce::String apiErrorMessage (int status, const juce::String& raw)
 inline Reply parseReply (int status, const juce::String& raw)
 {
     Reply r;
+    r.raw = raw;
     if (status != 200) { r.error = apiErrorMessage (status, raw); return r; }
     const auto v = juce::JSON::parse (raw);
     auto* o = v.getDynamicObject();
@@ -374,6 +385,8 @@ inline Reply parseReply (int status, const juce::String& raw)
         for (auto& b : *arr)
         {
             const auto type = b["type"].toString();
+            if (type == "tool_use")
+                r.toolUses.push_back ({ b["id"].toString(), b["name"].toString(), b["input"] });
             if (type == "text")
                 r.text << (r.text.isNotEmpty() ? "\n" : "") << b["text"].toString().trim();
             else if (type == "tool_use" && b["name"].toString() == kToolName && r.toolUseId.isEmpty())
@@ -391,6 +404,12 @@ inline Reply parseReply (int status, const juce::String& raw)
                     }
             }
         }
+    if (r.stopReason == "max_tokens" && ! r.toolUses.empty() && r.toolUseId.isEmpty())
+    {
+        r.toolUses.clear();
+        r.error = utf ("La respuesta se cort\xc3\xb3 antes de terminar los cambios; no se aplic\xc3\xb3 nada.");
+        return r;
+    }
     if (r.stopReason == "max_tokens" && r.toolUseId.isEmpty())
     {
         r.error = utf ("La respuesta se cort\xc3\xb3 por largo. Prob\xc3\xa1 con un pedido m\xc3\xa1s concreto.");
@@ -400,6 +419,7 @@ inline Reply parseReply (int status, const juce::String& raw)
     {
         // la herramienta pudo quedar incompleta: no se aplica nada
         r.changes.clear();
+        r.toolUses.clear();
         r.error = utf ("La respuesta se cort\xc3\xb3 antes de terminar los cambios; no se aplic\xc3\xb3 nada.");
         return r;
     }

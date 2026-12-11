@@ -19,6 +19,18 @@ struct Line
     std::vector<Applied> changes;
     std::vector<Rejected> rejected;
     bool undone = false;
+    int id = 0;                    // número de línea (para actualizarla después, por ejemplo con la verificación)
+    juce::uint32 tag = 0;          // pedido al que pertenece (para deshacerlo completo)
+    bool awaitingApproval = false; // plan mostrado, esperando el OK del productor
+    bool applied = true;           // los cambios de la línea están aplicados
+    juce::StringArray details;     // verificación: mediciones antes y después
+};
+
+// Resultado de un manejador propio del plugin: la línea a mostrar y un resultado por cada llamada a herramienta
+struct Handled
+{
+    Line line;
+    std::vector<std::pair<juce::String, juce::String>> results;   // (tool_use_id, texto)
 };
 
 // Lo que cada plugin le da al copiloto (todo se llama en el hilo de mensajes)
@@ -29,6 +41,14 @@ struct Host
     std::function<std::vector<ParamInfo>()> catalog;                         // parámetros permitidos, con valores actuales
     std::function<bool (const std::vector<Applied>&, const juce::String&)> apply;   // aplica guardando foto para deshacer
     std::function<bool()> undo;                                              // deshace el último cambio del copiloto
+
+    // Opcional: el plugin maneja sus propias herramientas (en vez de aplicar_cambios)
+    juce::String system;                                                     // system prompt propio
+    std::function<juce::var()> tools;                                        // definiciones de herramientas
+    std::function<Handled (const Reply&, const juce::String& text, int lineId)> handle;   // respuesta de la API -> línea
+    std::function<Handled (const juce::String& text, int lineId)> offline;   // sin API key: reglas locales
+    std::function<void (bool approve)> decide;                               // OK / cancelar del plan pendiente
+    std::function<bool (juce::uint32 tag)> undoTag;                          // deshace un pedido completo
 };
 
 //==============================================================================
@@ -122,10 +142,18 @@ public:
         if (text.isEmpty() || busy) return;
         if (! settings.hasKey())
         {
+            if (host.offline)   // sin key: reglas locales, sin red
+            {
+                add ({ Line::user, text });
+                auto h = host.offline (text, lineCounter + 1);
+                add (std::move (h.line));
+                return;
+            }
             add ({ Line::info, utf ("Para usar COPILOTO carg\xc3\xa1 tu API key de Claude en CONFIGURAR. "
                                     "Es opcional: todo lo dem\xc3\xa1s del plugin funciona sin key y sin internet.") });
             return;
         }
+        if (hasPendingApproval()) decide (false);   // un pedido nuevo cancela el plan sin confirmar
         if (history.size() > kMaxHistory)
         {
             newChat();
@@ -137,20 +165,26 @@ public:
         juce::String ctx = "<contexto>\n";
         if (host.context) ctx << host.context().trimEnd() << "\n\n";
         const auto hash = definitionsHash (cat);
-        if (hash != sentDefinitions)
-            ctx << utf ("Definiciones de par\xc3\xa1metros (id | nombre | rango o opciones | paso m\xc3\xa1ximo por pedido):\n") << definitionsText (cat) << "\n";
-        ctx << utf ("Valores actuales (solo los que no est\xc3\xa1n en su valor por defecto):\n") << valuesText (cat) << "\n</contexto>\n\n";
+        if (! cat.empty())
+        {
+            if (hash != sentDefinitions)
+                ctx << utf ("Definiciones de par\xc3\xa1metros (id | nombre | rango o opciones | paso m\xc3\xa1ximo por pedido):\n") << definitionsText (cat) << "\n";
+            ctx << utf ("Valores actuales (solo los que no est\xc3\xa1n en su valor por defecto):\n") << valuesText (cat) << "\n";
+        }
+        ctx << "</contexto>\n\n";
         if (pendingNote.isNotEmpty()) ctx << pendingNote << "\n";
         ctx << "Pedido: " << text;
 
         juce::Array<juce::var> content;
-        if (pendingToolUseId.isNotEmpty())
-            content.add (toolResultBlock (pendingToolUseId, pendingToolResult, pendingToolError));
+        for (auto& r : pendingResults)
+            content.add (toolResultBlock (r.first, r.second, pendingToolError));
         content.add (textBlock (ctx));
 
         auto msgs = history;
         msgs.add (message ("user", content));
-        const auto body = buildRequestBody (settings, systemPrompt (host.role), msgs);
+        const auto body = buildRequestBody (settings, host.system.isNotEmpty() ? host.system : systemPrompt (host.role), msgs,
+                                            host.tools ? host.tools() : juce::var());
+        currentText = text;
 
         busy = true;
         notify();
@@ -171,14 +205,15 @@ public:
         });
     }
 
-    // Deshace el último cambio del copiloto
+    // Deshace el último pedido aplicado del copiloto (completo)
     bool undo()
     {
-        if (busy || ! host.undo) return false;
+        if (busy || ! (host.undo || host.undoTag)) return false;
         for (auto it = lines.rbegin(); it != lines.rend(); ++it)
-            if (! it->changes.empty() && ! it->undone)
+            if (! it->changes.empty() && ! it->undone && it->applied)
             {
-                if (! host.undo()) return false;
+                const bool ok = (it->tag != 0 && host.undoTag) ? host.undoTag (it->tag) : (host.undo && host.undo());
+                if (! ok) return false;
                 it->undone = true;
                 pendingNote << utf ("(El productor deshizo el \xc3\xbaltimo cambio que aplicaste.)\n");
                 add ({ Line::info, utf ("Deshecho: los par\xc3\xa1metros volvieron a como estaban.") });
@@ -190,15 +225,47 @@ public:
     bool canUndo() const
     {
         for (auto it = lines.rbegin(); it != lines.rend(); ++it)
-            if (! it->changes.empty() && ! it->undone) return true;
+            if (! it->changes.empty() && ! it->undone && it->applied) return true;
         return false;
     }
+
+    // Plan esperando el OK del productor (modo "confirmar antes de aplicar")
+    bool hasPendingApproval() const
+    {
+        for (auto& l : lines) if (l.awaitingApproval) return true;
+        return false;
+    }
+
+    void decide (bool approve)
+    {
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it)
+            if (it->awaitingApproval)
+            {
+                it->awaitingApproval = false;
+                it->applied = approve;
+                if (! approve) it->details.add (utf ("Cancelado: no se aplic\xc3\xb3 nada."));
+                if (host.decide) host.decide (approve);
+                pendingNote << (approve ? utf ("(El productor aprob\xc3\xb3 el plan.)\n") : utf ("(El productor cancel\xc3\xb3 el plan: no se aplic\xc3\xb3.)\n"));
+                notify();
+                return;
+            }
+    }
+
+    // Cambia una línea ya mostrada (por ejemplo, con el resultado de la verificación)
+    bool updateLine (int lineId, const std::function<void (Line&)>& f)
+    {
+        for (auto& l : lines)
+            if (l.id == lineId) { f (l); notify(); return true; }
+        return false;
+    }
+
+    // Nota para el próximo pedido a la API (resultado de una verificación, por ejemplo)
+    void addNote (const juce::String& s) { pendingNote << s.trimEnd() << "\n"; }
 
     void newChat()
     {
         history.clear();
-        pendingToolUseId.clear();
-        pendingToolResult.clear();
+        pendingResults.clear();
         pendingNote.clear();
         sentDefinitions = 0;
         lines.clear();
@@ -219,7 +286,7 @@ public:
     static constexpr int kMaxHistory = 40;   // mensajes (unos 20 pedidos)
 
 private:
-    void add (Line l) { lines.push_back (std::move (l)); notify(); }
+    void add (Line l) { l.id = ++lineCounter; lines.push_back (std::move (l)); notify(); }
     void notify() { if (onChange) onChange(); }
 
     void finish (const Reply& reply, const juce::Array<juce::var>& msgs, juce::int64 hash)
@@ -236,10 +303,23 @@ private:
         if (auto* arr = reply.assistantContent.getArray()) content = *arr;
         history.add (message ("assistant", content));
         sentDefinitions = hash;
-        pendingToolUseId.clear();
-        pendingToolResult.clear();
+        pendingResults.clear();
         pendingToolError = false;
         pendingNote.clear();
+
+        if (host.handle)
+        {
+            auto h = host.handle (reply, currentText, lineCounter + 1);
+            for (auto& tu : reply.toolUses)   // la API exige un resultado por cada llamada
+            {
+                bool has = false;
+                for (auto& r : h.results) if (r.first == tu.id) has = true;
+                if (! has) h.results.push_back ({ tu.id, "Sin resultado." });
+            }
+            pendingResults = h.results;
+            add (std::move (h.line));
+            return;
+        }
 
         if (reply.toolUseId.isEmpty())
         {
@@ -252,8 +332,7 @@ private:
         bool ok = true;
         if (! v.applied.empty())
             ok = host.apply && host.apply (v.applied, "COPILOTO: " + (reply.explanation.isNotEmpty() ? reply.explanation.upToFirstOccurrenceOf ("\n", false, false).substring (0, 60) : juce::String ("cambios")));
-        pendingToolUseId = reply.toolUseId;
-        pendingToolResult = ok ? toolResultText (v, cat) : juce::String ("No se pudo aplicar ninguno de los cambios.");
+        pendingResults.push_back ({ reply.toolUseId, ok ? toolResultText (v, cat) : juce::String ("No se pudo aplicar ninguno de los cambios.") });
         pendingToolError = ! ok;
 
         Line l { Line::assistant, {} };
@@ -269,8 +348,10 @@ private:
     Transport transport;
     Settings settings;
     juce::Array<juce::var> history;
-    juce::String pendingToolUseId, pendingToolResult, pendingNote;
+    std::vector<std::pair<juce::String, juce::String>> pendingResults;   // (tool_use_id, resultado) para el próximo pedido
+    juce::String pendingNote, currentText;
     bool pendingToolError = false;
+    int lineCounter = 0;
     juce::int64 sentDefinitions = 0;
     std::vector<Line> lines;
     bool busy = false;
