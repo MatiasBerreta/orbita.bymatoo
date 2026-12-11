@@ -1811,8 +1811,10 @@ void SateliteProcessor::masterAdjust (bool correction)
     }
     if (std::fabs (want) <= 0.2f)
     {
-        network->postPeakReport (u8 ("Picos del master: ") + juce::String (before, 1) + u8 (" dBFS, ya est\xc3\xa1 en -6 (\xc2\xb1 0,2). No muevo nada."), peakPending.requester);
-        peakState = 0;
+        const bool estimated = master.staleCount() > 0;
+        network->postPeakReport (u8 ("Picos del master: ") + juce::String (before, 1) + u8 (" dBFS, ya est\xc3\xa1 en -6 (\xc2\xb1 0,2). No muevo nada.")
+                                 + (estimated ? u8 (" (Estimado: lo confirmo cuando suene el tema completo.)") : juce::String()), peakPending.requester);
+        peakState = estimated ? 2 : 0;   // con medio tema escuchado puede engañar: se verifica igual
         return;
     }
 

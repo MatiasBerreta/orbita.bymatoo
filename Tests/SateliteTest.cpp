@@ -1706,7 +1706,7 @@ int main()
                 const float m0 = C[0]->network->masterPeakDb.load();
                 auto r = C[(size_t) pd.from]->agentSubmit (juce::String::fromUTF8 (pd.text));
                 bool done = false;
-                for (double s = 0; s < 60.0 && ! done; s += 0.5)
+                for (double s = 0; s < 120.0 && ! done; s += 0.5)
                 {
                     play (0.5);
                     done = C[(size_t) pd.from]->agentLast().finished && C[0]->network->peakBusy.load() == 0;
@@ -1737,7 +1737,7 @@ int main()
             const auto f0 = faders();
             C[BASS]->startAnalyze();
             bool done = false;
-            for (double s = 0; s < 90.0 && ! done; s += 0.5)
+            for (double s = 0; s < 150.0 && ! done; s += 0.5)
             {
                 play (0.5);
                 done = C[BASS]->analyzeState.load() == SateliteProcessor::kDone && C[0]->network->peakBusy.load() == 0
@@ -1776,7 +1776,7 @@ int main()
             CHECK (std::fabs (C[0]->network->masterPeakDb.load() - after) < 0.3f, "reabrir: lo que muestra el Main coincide con el master real (%.1f)", C[0]->network->masterPeakDb.load());
             auto r = C[PAD]->agentSubmit (juce::String::fromUTF8 ("sub\xc3\xad 3 dB el pad"));
             bool done = false;
-            for (double s = 0; s < 60.0 && ! done; s += 0.5) { play (0.5); done = C[PAD]->agentLast().finished && C[0]->network->peakBusy.load() == 0; }
+            for (double s = 0; s < 120.0 && ! done; s += 0.5) { play (0.5); done = C[PAD]->agentLast().finished && C[0]->network->peakBusy.load() == 0; }
             const float after2 = songPeak();
             CHECK (done && std::fabs (after2 + 6.0f) <= 0.5f, "reabrir + pedido: el master vuelve a -6 dBFS (%.2f)", after2);
         }
