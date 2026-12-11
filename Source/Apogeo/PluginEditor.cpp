@@ -36,6 +36,92 @@ float SpectrumView::yForDb (float db) const
     return t * (float) getHeight();
 }
 
+float SpectrumView::freqForX (float x) const
+{
+    return 20.0f * std::pow (1000.0f, juce::jlimit (0.0f, 1.0f, x / (float) juce::jmax (1, getWidth())));
+}
+
+// escala de la EQ: ±15 dB sobre toda la altura, 0 dB en el centro
+float SpectrumView::yForEq (float gdb) const
+{
+    const float h = (float) getHeight() - 14.0f;
+    return h * 0.5f - juce::jlimit (-15.0f, 15.0f, gdb) / 15.0f * (h * 0.5f - 10.0f);
+}
+
+float SpectrumView::eqForY (float y) const
+{
+    const float h = (float) getHeight() - 14.0f;
+    return juce::jlimit (-12.0f, 12.0f, (h * 0.5f - y) / (h * 0.5f - 10.0f) * 15.0f);
+}
+
+void SpectrumView::drawEq (juce::Graphics& g)
+{
+    const float w = (float) getWidth();
+    g.setColour (Colours::warn.withAlpha (0.25f));
+    g.drawHorizontalLine ((int) yForEq (0.0f), 0.0f, w);
+
+    juce::Path p;
+    for (int i = 0; i < kSpecPoints; ++i)
+    {
+        const float fc = std::sqrt (freqs[(size_t) i] * freqs[(size_t) i + 1]);
+        const float x = xForFreq (fc), y = yForEq (eqCurve[(size_t) i]);
+        if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
+    }
+    g.setColour (Colours::warn);
+    g.strokePath (p, juce::PathStrokeType (2.0f));
+
+    for (int i = 0; i < (int) nodes.size(); ++i)
+    {
+        const auto& n = nodes[(size_t) i];
+        const float x = xForFreq (n.freq), y = yForEq (n.on ? n.gain : 0.0f);
+        const float r = i == selectedNode ? 7.0f : 5.0f;
+        g.setColour (n.on ? Colours::warn : Colours::textDim.withAlpha (0.6f));
+        g.fillEllipse (x - r, y - r, 2.0f * r, 2.0f * r);
+        if (i == selectedNode)
+        {
+            g.setColour (Colours::text);
+            g.drawEllipse (x - r - 2.0f, y - r - 2.0f, 2.0f * r + 4.0f, 2.0f * r + 4.0f, 1.2f);
+        }
+        g.setColour (Colours::bg);
+        g.setFont (font (9.0f));
+        g.drawText (juce::String (i + 1), juce::Rectangle<float> (x - r, y - r, 2.0f * r, 2.0f * r), juce::Justification::centred);
+    }
+    g.setColour (Colours::warn);
+    g.setFont (font (10.0f, true, 0.08f));
+    g.drawText ("EQ", juce::Rectangle<float> (36.0f, 0.0f, 40.0f, 14.0f), juce::Justification::left);
+}
+
+void SpectrumView::mouseDown (const juce::MouseEvent& e)
+{
+    dragging = -1;
+    float best = 14.0f;
+    for (int i = 0; i < (int) nodes.size(); ++i)
+    {
+        const auto& n = nodes[(size_t) i];
+        const float d = e.position.getDistanceFrom ({ xForFreq (n.freq), yForEq (n.on ? n.gain : 0.0f) });
+        if (d < best) { best = d; dragging = i; }
+    }
+    if (dragging >= 0)
+    {
+        selectedNode = dragging;
+        if (onSelect) onSelect (dragging);
+        if (onDragStart) onDragStart (dragging);
+        repaint();
+    }
+}
+
+void SpectrumView::mouseDrag (const juce::MouseEvent& e)
+{
+    if (dragging >= 0 && onDrag)
+        onDrag (dragging, juce::jlimit (20.0f, 20000.0f, freqForX (e.position.x)), eqForY (e.position.y));
+}
+
+void SpectrumView::mouseUp (const juce::MouseEvent&)
+{
+    if (dragging >= 0 && onDragEnd) onDragEnd (dragging);
+    dragging = -1;
+}
+
 void SpectrumView::paint (juce::Graphics& g)
 {
     const float w = (float) getWidth(), h = (float) getHeight();
@@ -65,6 +151,7 @@ void SpectrumView::paint (juce::Graphics& g)
         g.setColour (Colours::textDim);
         g.setFont (font (13.0f, false));
         g.drawText (utf ("Esperando se\xc3\xb1" "al\xe2\x80\xa6"), getLocalBounds(), juce::Justification::centred);
+        drawEq (g);
         return;
     }
 
@@ -101,6 +188,7 @@ void SpectrumView::paint (juce::Graphics& g)
     g.drawText ("PROMEDIO", legend.removeFromRight (70.0f), juce::Justification::right);
     g.setColour (Colours::accent);
     g.drawText ("EN VIVO", legend.removeFromRight (60.0f), juce::Justification::right);
+    drawEq (g);
 }
 
 //==============================================================================
@@ -285,8 +373,33 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
 
     // módulos de la cadena (pestañas)
     moduleViews[0] = std::make_unique<apogeo::views::InputView> (proc);
-    moduleViews[1] = std::make_unique<apogeo::views::LoudnessView> (proc);
-    const char* tabNames[] { "ENTRADA", "LOUDNESS FINAL" };
+    moduleViews[1] = std::make_unique<apogeo::views::EqView> (proc);
+    moduleViews[2] = std::make_unique<apogeo::views::SuppressorView> (proc);
+    moduleViews[3] = std::make_unique<apogeo::views::LoudnessView> (proc);
+    const char* tabNames[] { "ENTRADA", "EQ", "SUPRESOR", "LOUDNESS FINAL" };
+
+    // EQ: puntos arrastrables sobre el espectro, sincronizados con la pestaña EQ
+    auto* eqView = static_cast<apogeo::views::EqView*> (moduleViews[1].get());
+    eqView->onSelect = [this] (int b) { spectrum.selectedNode = b; spectrum.repaint(); };
+    spectrum.onSelect = [this, eqView] (int b) { eqView->select (b); showModule (1); };
+    auto bandParam = [this] (int b, const char* n) { return proc.apvts.getParameter (ApogeoProcessor::bandParam (b, n)); };
+    spectrum.onDragStart = [bandParam] (int b)
+    {
+        for (auto* n : { "freq", "gain" })
+            if (auto* p = bandParam (b, n)) p->beginChangeGesture();
+        if (auto* on = bandParam (b, "on"); on != nullptr && on->getValue() < 0.5f)
+            on->setValueNotifyingHost (1.0f);
+    };
+    spectrum.onDrag = [bandParam] (int b, float f, float gdb)
+    {
+        if (auto* p = bandParam (b, "freq")) p->setValueNotifyingHost (p->convertTo0to1 (f));
+        if (auto* p = bandParam (b, "gain")) p->setValueNotifyingHost (p->convertTo0to1 (gdb));
+    };
+    spectrum.onDragEnd = [bandParam] (int b)
+    {
+        for (auto* n : { "freq", "gain" })
+            if (auto* p = bandParam (b, n)) p->endChangeGesture();
+    };
     for (int i = 0; i < kNumModules; ++i)
     {
         addChildComponent (*moduleViews[(size_t) i]);
@@ -352,6 +465,29 @@ void ApogeoEditor::timerCallback()
     }
 
     history.target = proc.getTargetLufs();
+
+    // curva de EQ (incluye el estado actual de las bandas dinámicas)
+    {
+        std::array<orbita::BandSettings, orbita::EqEngine::kBands> bands;
+        proc.readBands (bands);
+        const bool eqActive = proc.apvts.getRawParameterValue ("eq_on")->load() > 0.5f;
+        const double sr = proc.currentSampleRate.load();
+        for (int b = 0; b < orbita::EqEngine::kBands; ++b)
+        {
+            if (bands[(size_t) b].dynamic) bands[(size_t) b].gainDb = proc.eq.getDynamicGain (b);
+            if (! eqActive) bands[(size_t) b].on = false;
+        }
+        for (int i = 0; i < apogeo::kSpecPoints; ++i)
+        {
+            const double fc = std::sqrt ((double) spectrum.freqs[(size_t) i] * spectrum.freqs[(size_t) i + 1]);
+            double sum = 0.0;
+            for (const auto& b : bands) sum += orbita::bandMagnitudeDb (b, fc, sr);
+            spectrum.eqCurve[(size_t) i] = (float) sum;
+        }
+        proc.readBands (bands);
+        for (int b = 0; b < orbita::EqEngine::kBands; ++b)
+            spectrum.nodes[(size_t) b] = { bands[(size_t) b].freq, bands[(size_t) b].gainDb, bands[(size_t) b].on && eqActive };
+    }
     if (++tick % 3 == 0 && fresh > 0)
         history.push (proc.loudness.shortTerm.load(), proc.loudness.momentary.load());
 

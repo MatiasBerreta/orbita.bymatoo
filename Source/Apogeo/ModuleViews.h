@@ -198,4 +198,175 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> clipAttach;
     float grBar = 0.0f;
 };
+
+//==============================================================================
+class EqView : public ModuleView
+{
+public:
+    explicit EqView (ApogeoProcessor& p) : proc (p)
+    {
+        const char* names[] { "GRAVES", "BANDA 2", "BANDA 3", "BANDA 4", "BANDA 5", "AIRE" };
+        for (int i = 0; i < orbita::EqEngine::kBands; ++i)
+        {
+            auto& b = bandBtns[(size_t) i];
+            b.setButtonText (names[i]);
+            b.setClickingTogglesState (true);
+            b.setRadioGroupId (4301);
+            b.onClick = [this, i] { if (bandBtns[(size_t) i].getToggleState()) select (i); };
+            addAndMakeVisible (b);
+        }
+        eqOn = std::make_unique<Toggle> (proc.apvts, "eq_on", "EQ ACTIVA");
+        addAndMakeVisible (*eqOn);
+        phase.addItemList (juce::StringArray { utf ("Fase m\xc3\xadnima"), juce::String ("Fase lineal") }, 1);
+        phaseAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "eq_phase", phase);
+        phase.setTooltip (utf ("Fase lineal: sin corrimiento de fase, m\xc3\xa1s latencia (~85 ms). Las bandas din\xc3\xa1micas siempre son de fase m\xc3\xadnima."));
+        addAndMakeVisible (phase);
+        mode.addItemList ({ "Stereo", "Mid", "Side" }, 1);
+        addAndMakeVisible (mode);
+        select (0);
+    }
+
+    std::function<void (int)> onSelect;
+    int getSelected() const { return selected; }
+
+    void select (int b)
+    {
+        selected = juce::jlimit (0, orbita::EqEngine::kBands - 1, b);
+        bandBtns[(size_t) selected].setToggleState (true, juce::dontSendNotification);
+        auto id = [this] (const char* n) { return ApogeoProcessor::bandParam (selected, n); };
+
+        onBtn = std::make_unique<Toggle> (proc.apvts, id ("on"), "ON");
+        dynBtn = std::make_unique<Toggle> (proc.apvts, id ("dyn"), utf ("DIN\xc3\x81MICA"));
+        dynBtn->setTooltip (utf ("La banda act\xc3\xba" "a solo cuando su nivel supera el UMBRAL (corta solo cuando aparece el problema)."));
+        freq = std::make_unique<Knob> (proc.apvts, id ("freq"), "FRECUENCIA", [] (double v)
+        {
+            return v >= 1000.0 ? juce::String (v / 1000.0, 2) + " kHz" : juce::String ((int) std::lround (v)) + " Hz";
+        });
+        gain = std::make_unique<Knob> (proc.apvts, id ("gain"), "GANANCIA", [] (double v) { return signedDb (v) + " dB"; });
+        q = std::make_unique<Knob> (proc.apvts, id ("q"), "Q", [] (double v) { return juce::String (v, 2); });
+        thr = std::make_unique<Knob> (proc.apvts, id ("thr"), "UMBRAL", [] (double v) { return juce::String (v, 1) + " dB"; });
+        modeAttach.reset();
+        modeAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, id ("mode"), mode);
+
+        for (juce::Component* c : std::initializer_list<juce::Component*> { onBtn.get(), dynBtn.get(), freq.get(), gain.get(), q.get(), thr.get() })
+            addAndMakeVisible (c);
+        resized();
+        repaint();
+        if (onSelect) onSelect (selected);
+    }
+
+    void resized() override
+    {
+        for (int i = 0; i < orbita::EqEngine::kBands; ++i)
+            bandBtns[(size_t) i].setBounds (292 + (i % 3) * 64, 12 + (i / 3) * 40, 60, 28);
+        if (onBtn == nullptr) return;
+        onBtn->setBounds (496, 12, 80, 28);
+        mode.setBounds (496, 52, 80, 28);
+        freq->setBounds (586, 0, 74, 92);
+        gain->setBounds (662, 0, 74, 92);
+        q->setBounds (738, 0, 64, 92);
+        dynBtn->setBounds (810, 12, 96, 28);
+        thr->setBounds (910, 0, 74, 92);
+        eqOn->setBounds (994, 12, 162, 28);
+        phase.setBounds (994, 52, 162, 28);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const bool lin = proc.apvts.getRawParameterValue ("eq_phase")->load() > 0.5f;
+        const double ms = 1000.0 * proc.latencySamples.load() / juce::jmax (1.0, proc.currentSampleRate.load());
+        std::array<orbita::BandSettings, orbita::EqEngine::kBands> bands;
+        proc.readBands (bands);
+        const auto& b = bands[(size_t) selected];
+
+        Readout r { g };
+        r.line ("FASE", lin ? "Lineal" : utf ("M\xc3\xadnima"));
+        r.line ("LATENCIA TOTAL", juce::String (ms, 1) + " ms");
+        int active = 0;
+        for (const auto& x : bands) active += x.on ? 1 : 0;
+        r.line ("BANDAS ACTIVAS", juce::String (active) + " de 6");
+        if (b.dynamic && b.on)
+            r.line (utf ("DIN\xc3\x81MICA AHORA"), signedDb (proc.eq.getDynamicGain (selected)) + " dB", Colours::accent);
+        else
+            r.line ("BANDA ELEGIDA", b.on ? signedDb (b.gainDb) + " dB" : juce::String ("apagada"), b.on ? Colours::text : Colours::textDim);
+
+        g.setColour (Colours::textDim);
+        g.setFont (font (9.5f, false));
+        g.drawText (utf ("Arrastr\xc3\xa1 los puntos sobre el espectro"), juce::Rectangle<int> (292, 80, 200, 12), juce::Justification::centredLeft);
+    }
+
+private:
+    ApogeoProcessor& proc;
+    std::array<juce::TextButton, orbita::EqEngine::kBands> bandBtns;
+    std::unique_ptr<Toggle> eqOn, onBtn, dynBtn;
+    std::unique_ptr<Knob> freq, gain, q, thr;
+    juce::ComboBox phase, mode;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> phaseAttach, modeAttach;
+    int selected = 0;
+};
+
+//==============================================================================
+class SuppressorView : public ModuleView
+{
+public:
+    explicit SuppressorView (ApogeoProcessor& p) : proc (p)
+    {
+        onBtn = std::make_unique<Toggle> (proc.apvts, "res_on", "SUPRESOR");
+        depth = std::make_unique<Knob> (proc.apvts, "res_depth", "PROFUNDIDAD", [] (double v) { return juce::String (v, 1) + " dB"; });
+        thr = std::make_unique<Knob> (proc.apvts, "res_thr", "UMBRAL", [] (double v) { return juce::String (v, 1) + " dB"; });
+        onBtn->setTooltip (utf ("Aten\xc3\xba" "a solo las resonancias angostas que sobresalen (estilo soothe), entre 180 Hz y 18 kHz."));
+        for (juce::Component* c : std::initializer_list<juce::Component*> { onBtn.get(), depth.get(), thr.get() })
+            addAndMakeVisible (c);
+    }
+
+    void resized() override
+    {
+        onBtn->setBounds (300, 12, 120, 28);
+        depth->setBounds (432, 0, 84, 92);
+        thr->setBounds (524, 0, 84, 92);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto& s = proc.suppressor;
+        const bool on = proc.apvts.getRawParameterValue ("res_on")->load() > 0.5f;
+        const float mc = s.maxCutDb.load(), mf = s.maxCutHz.load();
+        Readout r { g };
+        r.line ("ESTADO", on ? "activo" : "apagado", on ? Colours::accent : Colours::textDim);
+        r.line (utf ("RECORTE M\xc3\x81XIMO"), on && mc > 0.05f ? "-" + juce::String (mc, 1) + " dB" : juce::String ("0.0 dB"));
+        r.line ("EN", on && mc > 0.05f ? (mf >= 1000.0f ? juce::String (mf / 1000.0f, 2) + " kHz" : juce::String ((int) mf) + " Hz")
+                                       : utf ("\xe2\x80\x94"));
+        r.line ("VENTANA FFT", juce::String (s.getFftSize()) + " muestras");
+
+        // recorte por frecuencia
+        auto area = juce::Rectangle<float> (624.0f, 6.0f, 532.0f, 80.0f);
+        g.setColour (Colours::panelHi);
+        g.fillRoundedRectangle (area, 6.0f);
+        g.setColour (Colours::textDim);
+        g.setFont (font (9.0f, false));
+        auto xFor = [&] (double f) { return area.getX() + area.getWidth() * (float) (std::log (f / 100.0) / std::log (200.0)); };
+        for (double f : { 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
+            g.drawText (f >= 1000.0 ? juce::String ((int) (f / 1000.0)) + "k" : juce::String ((int) f),
+                        juce::Rectangle<float> (xFor (f) - 12.0f, area.getBottom() - 12.0f, 24.0f, 12.0f), juce::Justification::centred);
+        const auto& d = s.display;
+        const double binHz = s.getSampleRate() / s.getFftSize();
+        juce::Path p;
+        p.startNewSubPath (area.getX(), area.getY() + 4.0f);
+        for (size_t k = 1; k < d.size(); ++k)
+        {
+            const double f = (double) k * binHz;
+            if (f < 100.0 || f > 20000.0) continue;
+            p.lineTo (xFor (f), area.getY() + 4.0f + (area.getHeight() - 20.0f) * juce::jlimit (0.0f, 1.0f, d[k] / 12.0f));
+        }
+        g.setColour (Colours::warn);
+        g.strokePath (p, juce::PathStrokeType (1.4f));
+        g.setColour (Colours::textDim);
+        g.drawText (utf ("RECORTE POR FRECUENCIA (0 a 12 dB)"), area.reduced (8.0f, 4.0f).removeFromTop (12.0f), juce::Justification::right);
+    }
+
+private:
+    ApogeoProcessor& proc;
+    std::unique_ptr<Toggle> onBtn;
+    std::unique_ptr<Knob> depth, thr;
+};
 } // namespace apogeo::views

@@ -28,6 +28,13 @@ int main()
     proc->setPlayConfigDetails (2, 2, sr, block);
     proc->prepareToPlay (sr, block);
 
+    // EQ de ejemplo (graves -2 dB, banda 5 +2 dB dinámica) y supresor activo
+    auto setP = [&] (const juce::String& id, float v) { if (auto* p = proc->apvts.getParameter (id)) p->setValueNotifyingHost (p->convertTo0to1 (v)); };
+    setP ("b1_on", 1.0f); setP ("b1_gain", -2.0f);
+    setP ("b3_on", 1.0f); setP ("b3_gain", -3.0f); setP ("b3_freq", 350.0f);
+    setP ("b5_on", 1.0f); setP ("b5_gain", 2.0f); setP ("b6_on", 1.0f); setP ("b6_gain", 1.5f);
+    setP ("res_on", 1.0f);
+
     // empuje de +10 dB contra el limitador (techo -1 dBTP)
     if (auto* d = proc->apvts.getParameter ("drive"))
         d->setValueNotifyingHost (d->convertTo0to1 (10.0f));

@@ -28,11 +28,27 @@ public:
     std::array<float, kSpecPoints + 1> freqs {};
     bool hasData = false;
 
+    // curva de EQ superpuesta, con un punto arrastrable por banda
+    struct Node { float freq = 1000.0f, gain = 0.0f; bool on = false; };
+    std::array<float, kSpecPoints> eqCurve {};
+    std::array<Node, 6> nodes {};
+    int selectedNode = 0;
+    std::function<void (int)> onSelect, onDragStart, onDragEnd;
+    std::function<void (int, float, float)> onDrag;   // banda, frecuencia, ganancia
+
     void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
 
 private:
     float xForFreq (float f) const;
+    float freqForX (float x) const;
     float yForDb (float db) const;
+    float yForEq (float g) const;
+    float eqForY (float y) const;
+    void drawEq (juce::Graphics&);
+    int dragging = -1;
 };
 
 //==============================================================================
@@ -84,7 +100,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> targetAttach;
 
     // módulos de la cadena, con pestañas
-    static constexpr int kNumModules = 2;
+    static constexpr int kNumModules = 4;
     std::array<std::unique_ptr<apogeo::views::ModuleView>, kNumModules> moduleViews;
     std::array<juce::TextButton, kNumModules> moduleTabs;
     int currentModule = 1;

@@ -25,6 +25,17 @@ ApogeoProcessor::ApogeoProcessor()
     clipThr = apvts.getRawParameterValue ("clip_thr");
     release = apvts.getRawParameterValue ("release");
     loudAuto = apvts.getRawParameterValue ("loud_auto");
+    eqOn = apvts.getRawParameterValue ("eq_on");
+    eqPhase = apvts.getRawParameterValue ("eq_phase");
+    resOn = apvts.getRawParameterValue ("res_on");
+    resDepth = apvts.getRawParameterValue ("res_depth");
+    resThr = apvts.getRawParameterValue ("res_thr");
+    for (int b = 0; b < orbita::EqEngine::kBands; ++b)
+    {
+        const char* names[] { "on", "freq", "gain", "q", "mode", "dyn", "thr" };
+        for (int k = 0; k < 7; ++k)
+            bandParams[(size_t) b][(size_t) k] = apvts.getRawParameterValue (bandParam (b, names[k]));
+    }
     scopeL.assign ((size_t) apogeo::kScopeFifoSize, 0.0f);
     scopeR.assign ((size_t) apogeo::kScopeFifoSize, 0.0f);
     startTimerHz (4);
@@ -49,6 +60,7 @@ void ApogeoProcessor::updateInputStage()
 void ApogeoProcessor::timerCallback()
 {
     autoLoudnessStep();
+    updateLinearPhase();
 
     const bool autoOn = inAuto->load() > 0.5f;
     if (autoOn && ! lastAuto)
@@ -254,6 +266,36 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "release", 1 }, "Release",
         juce::NormalisableRange<float> (5.0f, 500.0f, 1.0f, 0.4f), 80.0f, juce::AudioParameterFloatAttributes().withLabel ("ms")));
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "loud_auto", 1 }, "Auto Loudness", false));
+
+    // EQ: 6 bandas (1 = shelf de graves, 2-5 = campanas, 6 = shelf de aire)
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "eq_on", 1 }, "EQ", true));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "eq_phase", 1 }, "EQ Phase",
+        juce::StringArray { "Fase minima", "Fase lineal" }, 0));
+    const float defFreq[] { 60.0f, 200.0f, 500.0f, 2500.0f, 6000.0f, 12000.0f };
+    for (int b = 0; b < orbita::EqEngine::kBands; ++b)
+    {
+        const juce::String n = "Band " + juce::String (b + 1) + " ";
+        const bool shelf = (b == 0 || b == orbita::EqEngine::kBands - 1);
+        layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { bandParam (b, "on"), 1 }, n + "On", false));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { bandParam (b, "freq"), 1 }, n + "Freq",
+            juce::NormalisableRange<float> (20.0f, 20000.0f, 0.1f, 0.25f), defFreq[b], juce::AudioParameterFloatAttributes().withLabel ("Hz")));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { bandParam (b, "gain"), 1 }, n + "Gain",
+            juce::NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { bandParam (b, "q"), 1 }, n + "Q",
+            juce::NormalisableRange<float> (0.3f, 10.0f, 0.01f, 0.5f), shelf ? 0.7f : 1.0f));
+        layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { bandParam (b, "mode"), 1 }, n + "Mode",
+            juce::StringArray { "Stereo", "Mid", "Side" }, 0));
+        layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { bandParam (b, "dyn"), 1 }, n + "Dynamic", false));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { bandParam (b, "thr"), 1 }, n + "Threshold",
+            juce::NormalisableRange<float> (-60.0f, 0.0f, 0.1f), -30.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
+    }
+
+    // Supresor de resonancias
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "res_on", 1 }, "Resonance Suppressor", false));
+    layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "res_depth", 1 }, "Suppressor Depth",
+        juce::NormalisableRange<float> (0.0f, 12.0f, 0.1f), 4.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
+    layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "res_thr", 1 }, "Suppressor Threshold",
+        juce::NormalisableRange<float> (2.0f, 15.0f, 0.1f), 6.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
     return layout;
 }
 
@@ -287,11 +329,22 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     lookaheadBase = juce::jmax (1, (int) std::lround (0.0015 * sampleRate));
     limiter.prepare (sampleRate * 4.0, lookaheadBase * 4, maxBlock * 4);
     tpStage.prepare (sampleRate, maxBlock);
+
+    // EQ + supresor
+    eq.prepare (sampleRate);
+    suppressor.prepare (sampleRate);
+    firSize = sampleRate <= 50000.0 ? 8192 : (sampleRate <= 100000.0 ? 16384 : 32768);
+    linearFir.prepare ({ sampleRate, (juce::uint32) maxBlock, 2 });
+    linearFir.reset();
+    lastFirKey = {};
+    sideScratch.setSize (1, maxBlock, false, true, true);
     driveGain = juce::Decibels::decibelsToGain ((double) drive->load());
     grForUi.store (0.0f);
     grForTimer.store (0.0f);
 
-    const int lat = (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase + tpStage.getLatency();
+    linearActive.store (eqPhase->load() > 0.5f);
+    updateLinearPhase();
+    const int lat = computeLatency();
     latencySamples.store (lat);
     setLatencySamples (lat);
 }
@@ -351,7 +404,10 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     updateInputStage();
     inputStage.process (buffer.getArrayOfWritePointers(), numCh, n);
 
-    // (próximos módulos: EQ, dinámica, saturación, estéreo)
+    // EQ (correctiva / tonal / dinámica, M/S) + supresor de resonancias
+    processEq (buffer, numCh);
+
+    // (próximos módulos: dinámica, saturación, estéreo)
 
     // 6 · Loudness final
     processLoudness (buffer, numCh);
@@ -403,6 +459,158 @@ int ApogeoProcessor::popScope (float* l, float* r, int maxSamples)
     }
     scopeFifo.finishedRead (size1 + size2);
     return size1 + size2;
+}
+
+//==============================================================================
+void ApogeoProcessor::readBands (std::array<orbita::BandSettings, orbita::EqEngine::kBands>& out) const
+{
+    for (int b = 0; b < orbita::EqEngine::kBands; ++b)
+    {
+        const auto& p = bandParams[(size_t) b];
+        auto& s = out[(size_t) b];
+        s.on = p[0]->load() > 0.5f;
+        s.freq = p[1]->load();
+        s.gainDb = p[2]->load();
+        s.q = p[3]->load();
+        s.mode = (orbita::BandMode) juce::jlimit (0, 2, (int) std::lround (p[4]->load()));
+        s.dynamic = p[5]->load() > 0.5f;
+        s.thresholdDb = p[6]->load();
+        s.type = b == 0 ? orbita::BandType::lowShelf
+               : (b == orbita::EqEngine::kBands - 1 ? orbita::BandType::highShelf : orbita::BandType::bell);
+    }
+}
+
+int ApogeoProcessor::computeLatency() const
+{
+    int lat = suppressor.getLatency();
+    if (oversampler != nullptr)
+        lat += (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase + tpStage.getLatency();
+    if (linearActive.load())
+        lat += firSize / 2 + linearFir.getLatency();
+    return lat;
+}
+
+// EQ en M/S. En fase lineal las bandas estáticas van por FIR (convolución) y las dinámicas por SVF.
+// El FIR corre siempre en fase lineal (aunque la EQ esté apagada) para que la latencia no cambie.
+void ApogeoProcessor::processEq (juce::AudioBuffer<float>& buffer, int numCh)
+{
+    const int n = buffer.getNumSamples();
+    const bool lin = linearActive.load();
+    const bool on = eqOn->load() > 0.5f;
+
+    std::array<orbita::BandSettings, orbita::EqEngine::kBands> bands;
+    readBands (bands);
+    eq.setBands (bands, lin);
+
+    for (int start = 0; start < n; start += maxBlock)
+    {
+        const int len = juce::jmin (maxBlock, n - start);
+        float* l = buffer.getWritePointer (0) + start;
+        float* r = numCh > 1 ? buffer.getWritePointer (1) + start : nullptr;
+        float* s = r != nullptr ? r : sideScratch.getWritePointer (0);
+        if (r == nullptr)
+            juce::FloatVectorOperations::clear (s, len);
+        else
+            for (int i = 0; i < len; ++i)
+            {
+                const float m = 0.5f * (l[i] + r[i]), d = 0.5f * (l[i] - r[i]);
+                l[i] = m;
+                r[i] = d;
+            }
+
+        if (lin)
+        {
+            float* chans[2] { l, s };
+            juce::dsp::AudioBlock<float> blk (chans, 2, (size_t) len);
+            linearFir.process (juce::dsp::ProcessContextReplacing<float> (blk));
+        }
+        if (on)
+            eq.process (l, s, len);
+
+        if (r != nullptr)
+            for (int i = 0; i < len; ++i)
+            {
+                const float m = l[i], d = r[i];
+                l[i] = m + d;
+                r[i] = m - d;
+            }
+    }
+
+    // supresor de resonancias (siempre en la cadena: latencia fija)
+    suppressor.setParams (resOn->load() > 0.5f, resDepth->load(), resThr->load());
+    suppressor.process (buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : buffer.getWritePointer (0), n);
+}
+
+// Hilo de mensajes: cambia la latencia al pasar de fase mínima a lineal y rediseña el FIR
+// cuando cambian las bandas estáticas.
+void ApogeoProcessor::updateLinearPhase()
+{
+    const bool wantLinear = eqPhase->load() > 0.5f;
+    if (wantLinear != linearActive.load())
+    {
+        linearActive.store (wantLinear);
+        if (oversampler != nullptr)
+        {
+            const int lat = computeLatency();
+            latencySamples.store (lat);
+            setLatencySamples (lat);
+        }
+    }
+    if (! wantLinear)
+        return;
+
+    std::array<orbita::BandSettings, orbita::EqEngine::kBands> bands;
+    readBands (bands);
+    const bool on = eqOn->load() > 0.5f;
+    const double sr = currentSampleRate.load();
+
+    juce::String key = juce::String (sr) + (on ? "1" : "0");
+    for (const auto& b : bands)
+        if (b.on && ! b.dynamic)
+            key << "|" << (int) b.type << "," << juce::String (b.freq, 1) << "," << juce::String (b.gainDb, 2)
+                << "," << juce::String (b.q, 3) << "," << (int) b.mode;
+    if (key == lastFirKey)
+        return;
+    lastFirKey = key;
+
+    const int N = firSize;
+    orbita::Fft fft;
+    fft.prepare (N);
+    std::vector<std::complex<float>> hm ((size_t) N), hs ((size_t) N);
+    for (int k = 0; k <= N / 2; ++k)
+    {
+        const double f = juce::jmax (1.0, k * sr / N);
+        double dm = 0.0, ds = 0.0;
+        if (on)
+            for (const auto& b : bands)
+            {
+                if (! b.on || b.dynamic) continue;
+                const double d = orbita::bandMagnitudeDb (b, f, sr);
+                if (b.mode != orbita::BandMode::side) dm += d;
+                if (b.mode != orbita::BandMode::mid) ds += d;
+            }
+        hm[(size_t) k] = { (float) std::pow (10.0, dm / 20.0), 0.0f };
+        hs[(size_t) k] = { (float) std::pow (10.0, ds / 20.0), 0.0f };
+        if (k > 0 && k < N / 2)
+        {
+            hm[(size_t) (N - k)] = hm[(size_t) k];
+            hs[(size_t) (N - k)] = hs[(size_t) k];
+        }
+    }
+    fft.transform (hm.data(), true);
+    fft.transform (hs.data(), true);
+
+    juce::AudioBuffer<float> ir (2, N);
+    const double pi = juce::MathConstants<double>::pi;
+    for (int i = 0; i < N; ++i)
+    {
+        const int idx = (i + N / 2) % N;
+        const float w = (float) (0.5 - 0.5 * std::cos (2.0 * pi * i / N));
+        ir.setSample (0, i, hm[(size_t) idx].real() / (float) N * w);
+        ir.setSample (1, i, hs[(size_t) idx].real() / (float) N * w);
+    }
+    linearFir.loadImpulseResponse (std::move (ir), sr, juce::dsp::Convolution::Stereo::yes,
+                                   juce::dsp::Convolution::Trim::no, juce::dsp::Convolution::Normalise::no);
 }
 
 void ApogeoProcessor::getStateInformation (juce::MemoryBlock& destData)

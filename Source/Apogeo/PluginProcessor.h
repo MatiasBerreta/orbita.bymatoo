@@ -7,6 +7,8 @@
 #include "../Common/PeakMeters.h"
 #include "../Common/InputStage.h"
 #include "../Common/Limiter.h"
+#include "../Common/EqEngine.h"
+#include "../Common/ResonanceSuppressor.h"
 
 namespace apogeo
 {
@@ -83,6 +85,12 @@ public:
     // Limitador (se lee desde la interfaz)
     std::atomic<float> grForUi { 0.0f };       // reducción máxima desde la última lectura de la UI (dB)
     std::atomic<float> grRecentDb { 0.0f };    // máximo de los últimos ~3 s (dB)
+
+    // EQ y supresor (se leen desde la interfaz)
+    orbita::EqEngine eq;
+    orbita::ResonanceSuppressor suppressor;
+    void readBands (std::array<orbita::BandSettings, orbita::EqEngine::kBands>& out) const;
+    static juce::String bandParam (int band, const char* name) { return "b" + juce::String (band + 1) + "_" + name; }
     std::atomic<int> latencySamples { 0 };
     std::atomic<int> loudAutoState { 0 };      // 0 apagado, 1 midiendo, 2 ajustando, 3 en objetivo, 4 frenado para no aplastar
 
@@ -115,6 +123,18 @@ private:
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
     orbita::LookaheadLimiter limiter;
     orbita::TruePeakStage tpStage;
+
+    // EQ (fase mínima con SVF o fase lineal con FIR) y supresor de resonancias
+    void processEq (juce::AudioBuffer<float>&, int numCh);
+    void updateLinearPhase();          // hilo de mensajes
+    int computeLatency() const;
+    juce::dsp::Convolution linearFir;
+    int firSize = 8192;
+    std::atomic<bool> linearActive { false };
+    juce::String lastFirKey;
+    juce::AudioBuffer<float> sideScratch;
+    std::atomic<float> *eqOn = nullptr, *eqPhase = nullptr, *resOn = nullptr, *resDepth = nullptr, *resThr = nullptr;
+    std::array<std::array<std::atomic<float>*, 7>, orbita::EqEngine::kBands> bandParams {};
     int maxBlock = 512, lookaheadBase = 72;
     double driveGain = 1.0;
     std::atomic<float> *loudOn = nullptr, *drive = nullptr, *clipOn = nullptr, *clipMode = nullptr, *clipThr = nullptr,

@@ -7,6 +7,8 @@
 #include "../Source/Common/PeakMeters.h"
 #include "../Source/Common/InputStage.h"
 #include "../Source/Common/Limiter.h"
+#include "../Source/Common/EqEngine.h"
+#include "../Source/Common/ResonanceSuppressor.h"
 
 namespace
 {
@@ -251,6 +253,112 @@ int main()
         m.process (ch, 2, n);
         check ("true peak de salida <= -1.0 dBTP", m.truePeakDb() <= -1.0f ? 1.0 : 0.0, 1.0, 0.0);
         std::printf ("       (medido %.2f dBTP, latencia %d)\n", m.truePeakDb(), st.getLatency());
+    }
+
+    // ===== EQ =====
+    {
+        std::printf ("\n=== EQ (SVF, M/S, dinamica) ===\n");
+        const double sr = 48000.0;
+        auto gainAt = [&] (const std::array<orbita::BandSettings, 6>& bands, double hz, bool useSide)
+        {
+            orbita::EqEngine e; e.prepare (sr); e.setBands (bands, false);
+            const int n = (int) sr;
+            std::vector<float> m ((size_t) n), s ((size_t) n);
+            for (int i = 0; i < n; ++i)
+            {
+                const float v = (float) (0.1 * std::sin (2.0 * pi * hz * i / sr));
+                m[(size_t) i] = useSide ? 0.0f : v;
+                s[(size_t) i] = useSide ? v : 0.0f;
+            }
+            e.process (m.data(), s.data(), n);
+            const auto& o = useSide ? s : m;
+            double e2 = 0.0;
+            for (int i = n / 2; i < n; ++i) e2 += (double) o[(size_t) i] * o[(size_t) i];
+            return 10.0 * std::log10 (e2 / (n / 2)) - 20.0 * std::log10 (0.1 / std::sqrt (2.0));
+        };
+        std::array<orbita::BandSettings, 6> b {};
+        b[2].on = true; b[2].type = orbita::BandType::bell; b[2].freq = 1000.0f; b[2].gainDb = 6.0f; b[2].q = 1.0f;
+        check ("campana +6 dB @1k: ganancia en 1 kHz", gainAt (b, 1000.0, false), 6.0, 0.15);
+        check ("campana +6 dB @1k: 100 Hz casi intacto", gainAt (b, 100.0, false), 0.0, 0.3);
+        check ("curva calculada = medida (700 Hz)", gainAt (b, 700.0, false), orbita::bandMagnitudeDb (b[2], 700.0, sr), 0.15);
+
+        std::array<orbita::BandSettings, 6> sh {};
+        sh[0].on = true; sh[0].type = orbita::BandType::lowShelf; sh[0].freq = 100.0f; sh[0].gainDb = -4.0f; sh[0].q = 0.7f;
+        check ("shelf graves -4 dB: 30 Hz", gainAt (sh, 30.0, false), -4.0, 0.3);
+        check ("shelf graves -4 dB: 3 kHz intacto", gainAt (sh, 3000.0, false), 0.0, 0.1);
+        check ("curva shelf calculada = medida (120 Hz)", gainAt (sh, 120.0, false), orbita::bandMagnitudeDb (sh[0], 120.0, sr), 0.15);
+        sh[0].type = orbita::BandType::highShelf; sh[0].freq = 10000.0f; sh[0].gainDb = 3.0f;
+        check ("shelf aire +3 dB: 18 kHz", gainAt (sh, 18000.0, false), orbita::bandMagnitudeDb (sh[0], 18000.0, sr), 0.15);
+
+        b[2].mode = orbita::BandMode::mid;
+        check ("banda solo Mid: el Side no cambia", gainAt (b, 1000.0, true), 0.0, 0.05);
+
+        // dinámica: corta -6 dB solo cuando la banda supera -30 dBFS
+        std::array<orbita::BandSettings, 6> d {};
+        d[3].on = true; d[3].freq = 3000.0f; d[3].gainDb = -6.0f; d[3].q = 2.0f; d[3].dynamic = true; d[3].thresholdDb = -30.0f;
+        check ("dinamica: senal fuerte (-20 dBFS) recortada", gainAt (d, 3000.0, false), -6.0, 0.5);
+        auto quiet = [&]
+        {
+            orbita::EqEngine e; e.prepare (sr); e.setBands (d, false);
+            const int n = (int) sr;
+            std::vector<float> m ((size_t) n), s ((size_t) n, 0.0f);
+            for (int i = 0; i < n; ++i) m[(size_t) i] = (float) (0.003 * std::sin (2.0 * pi * 3000.0 * i / sr));
+            e.process (m.data(), s.data(), n);
+            double e2 = 0.0;
+            for (int i = n / 2; i < n; ++i) e2 += (double) m[(size_t) i] * m[(size_t) i];
+            return 10.0 * std::log10 (e2 / (n / 2)) - 20.0 * std::log10 (0.003 / std::sqrt (2.0));
+        };
+        check ("dinamica: senal baja (-50 dBFS) intacta", quiet(), 0.0, 0.2);
+    }
+
+    // ===== Supresor de resonancias =====
+    {
+        std::printf ("\n=== Supresor de resonancias ===\n");
+        const double sr = 48000.0;
+        unsigned seed = 11;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return (float) (seed >> 8) / 16777216.0f * 2.0f - 1.0f; };
+        const int n = 3 * (int) sr;
+        auto run = [&] (bool on, float resoAmp, std::vector<float>& outL, std::vector<float>& inL)
+        {
+            orbita::ResonanceSuppressor rs; rs.prepare (sr); rs.setParams (on, 8.0f, 6.0f);
+            seed = 11;
+            outL.resize ((size_t) n); inL.resize ((size_t) n);
+            std::vector<float> r ((size_t) n);
+            for (int i = 0; i < n; ++i)
+            {
+                const float v = 0.1f * rnd() + resoAmp * (float) std::sin (2.0 * pi * 2500.0 * i / sr);
+                inL[(size_t) i] = outL[(size_t) i] = r[(size_t) i] = v;
+            }
+            for (int done = 0; done < n; done += 512)
+                rs.process (outL.data() + done, r.data() + done, std::min (512, n - done));
+            return rs.getLatency();
+        };
+        std::vector<float> o, in;
+        const int lat = run (false, 0.0f, o, in);
+        double err = 0.0;
+        for (int i = n / 2; i < n; ++i) err = std::max (err, (double) std::fabs (o[(size_t) i] - in[(size_t) (i - lat)]));
+        check ("apagado: reconstruccion exacta (error max)", err, 0.0, 1.0e-4);
+
+        // con resonancia fuerte a 2,5 kHz: se atenúa el tono, el ruido casi no cambia
+        run (true, 0.2f, o, in);
+        auto toneDb = [&] (const std::vector<float>& x, int offset)
+        {
+            double re = 0.0, im = 0.0;
+            for (int i = n / 2; i < n - lat; ++i)
+            {
+                const double ph = 2.0 * pi * 2500.0 * (i - offset) / sr;
+                re += x[(size_t) i] * std::cos (ph); im += x[(size_t) i] * std::sin (ph);
+            }
+            return 20.0 * std::log10 (std::sqrt (re * re + im * im) + 1e-12);
+        };
+        const double cutTone = toneDb (o, lat) - toneDb (in, 0);
+        check ("resonancia 2,5 kHz atenuada (dB, entre -8 y -2)", (cutTone < -2.0 && cutTone > -8.5) ? 1.0 : 0.0, 1.0, 0.0);
+        std::printf ("       (tono: %.2f dB)\n", cutTone);
+
+        run (true, 0.0f, o, in);
+        double eo = 0.0, ei = 0.0;
+        for (int i = n / 2; i < n - lat; ++i) { eo += (double) o[(size_t) (i + lat)] * o[(size_t) (i + lat)]; ei += (double) in[(size_t) i] * in[(size_t) i]; }
+        check ("ruido sin resonancias: nivel casi igual (dB)", 10.0 * std::log10 (eo / ei), 0.0, 1.0);
     }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;
