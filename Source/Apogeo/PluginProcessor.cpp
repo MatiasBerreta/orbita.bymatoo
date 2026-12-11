@@ -102,6 +102,14 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
     const bool on = loudOn->load() > 0.5f;
     const double sr = currentSampleRate.load();
 
+    // copia seca (para que con LOUDNESS apagado la salida sea exactamente la entrada, solo demorada)
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const float* x = buffer.getReadPointer (numCh > 1 ? ch : 0);
+        float* ring = loudDryRing.getWritePointer (ch);
+        for (int i = 0; i < n; ++i) ring[(loudDryPos + i) & (kRing - 1)] = x[i];
+    }
+
     // empuje (drive) suavizado
     const double target = on ? juce::Decibels::decibelsToGain ((double) drive->load()) : 1.0;
     const double coef = 1.0 - std::exp (-1.0 / (0.05 * sr));
@@ -169,6 +177,25 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
         for (int ch = 0; ch < numCh; ++ch)
             juce::FloatVectorOperations::clip (buffer.getWritePointer (ch), buffer.getReadPointer (ch), -c, c, n);
     }
+
+    // apagado: entrada demorada sin tocar (el filtro del sobremuestreo no cambia los picos); al prender o
+    // apagar, fundido de 30 ms
+    loudMix.setTargetValue (on ? 1.0f : 0.0f);
+    if (loudMix.isSmoothing() || loudMix.getTargetValue() < 0.5f)
+    {
+        const int lat = stageLatency (4);
+        for (int i = 0; i < n; ++i)
+        {
+            const float w = loudMix.getNextValue();
+            const int idx = (loudDryPos + i - lat) & (kRing - 1);
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                float* y = buffer.getWritePointer (ch);
+                y[i] = loudDryRing.getSample (ch, idx) + w * (y[i] - loudDryRing.getSample (ch, idx));
+            }
+        }
+    }
+    loudDryPos = (loudDryPos + n) & (kRing - 1);
 
     if (gr > grForUi.load()) grForUi.store (gr);
     if (gr > grForTimer.load()) grForTimer.store (gr);
@@ -263,7 +290,8 @@ void ApogeoProcessor::autoLoudnessStep()
     // ¿el corto plazo "asentado" (sin contar los cambios propios) sigue subiendo? -> vuelta de un break
     stTrail[(size_t) stPos] = st + pending;
     stPos = (stPos + 1) % (int) stTrail.size();
-    const bool stRising = st + pending > *std::min_element (stTrail.begin(), stTrail.end()) + 1.0f;
+    const auto [stLo, stHi] = std::minmax_element (stTrail.begin(), stTrail.end());
+    const bool stRising = *stHi - *stLo > 1.0f;   // sube o baja (entrada o salida de un break): no es momento de subir
     const float err = getTargetLufs() - (st + pending);
     if (std::fabs (err) < 0.3f)
     {
@@ -278,7 +306,7 @@ void ApogeoProcessor::autoLoudnessStep()
         // la reducción crece casi 1:1 con el empuje y varía de golpe a golpe: se usa la mitad del margen
         const float room = juce::jmin (kLimiterSoftDb - lim3, kClipSoftDb - clip3);
         if (stRising)
-            return;   // el corto plazo todavía está subiendo (vuelta de un break): esperar a que se asiente
+            return;   // el corto plazo se está moviendo (break): esperar a que se asiente
         const float next = juce::jmin (cleanDriveCap, cur + juce::jmin (step, 0.5f * room));
         if (room < 0.3f || next <= cur + 0.05f)
         {
@@ -518,6 +546,10 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     codecPeak.reset();
     bypassRing.setSize (2, kRing, false, true, true);
     deltaRing.setSize (2, kRing, false, true, true);
+    loudDryRing.setSize (2, kRing, false, true, true);
+    loudDryPos = 0;
+    loudMix.reset (sampleRate, 0.03);
+    loudMix.setCurrentAndTargetValue (apvts.getRawParameterValue ("loud_on")->load() > 0.5f ? 1.0f : 0.0f);
     deltaOut.setSize (2, juce::jmax (8192, samplesPerBlock), false, true, true);
     bypassRing.clear();
     deltaRing.clear();

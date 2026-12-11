@@ -258,6 +258,9 @@ private:
     juce::LinearSmoothedValue<float> satOnSmooth;
     juce::LinearSmoothedValue<float> stOnSmooth;   // estéreo: fundido al prender/apagar
     juce::AudioBuffer<float> stDry;
+    juce::AudioBuffer<float> loudDryRing;   // entrada del LOUDNESS, para pasarla limpia cuando está apagado
+    int loudDryPos = 0;
+    juce::LinearSmoothedValue<float> loudMix;
     bool stereoIdle = false;
     void processSaturation (juce::AudioBuffer<float>&, int numCh);
     orbita::LookaheadLimiter limiter;
