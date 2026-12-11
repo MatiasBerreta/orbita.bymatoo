@@ -451,8 +451,9 @@ void SateliteProcessor::onParamChanged (const juce::String& id, float before, fl
     else if ((origin == kOrigUser || origin == kOrigUndo) && aiLocks.erase (id) > 0) saveLocks();   // lo cambiaste vos: se libera
     else if (origin == kOrigPeak && isLocked (id)) { aiLocks[id] = after; saveLocks(); }   // el ajuste de picos corre todo junto: sigue bloqueado
 
-    // la mezcla cambió: lo medido del master queda viejo (salvo la carga del proyecto y el ajuste de picos, que es exacto)
-    if (origin != kOrigHost && origin != kOrigPeak && slotIndex >= 0) network->mixSerial.fetch_add (1);
+    // la mezcla cambió: lo medido del master queda viejo. Solo cambios puntuales (vos, la IA, deshacer); los procesos
+    // automáticos avisan una vez al terminar (Analizar, gain staging), no en cada ajuste fino que hacen solos.
+    if ((origin == kOrigUser || origin == kOrigAi || origin == kOrigUndo) && slotIndex >= 0) network->mixSerial.fetch_add (1);
 
     // gain staging automático: solo cuando lo prendés vos (ni la carga del proyecto, ni la IA, ni deshacer)
     if (id == "trim_auto")
@@ -647,7 +648,9 @@ int SateliteProcessor::runAuto (int modules, const juce::String& label, juce::ui
     for (auto& c : allowed) e.values.push_back ({ c.first, getParam (c.first) });
     snap.entries.push_back (std::move (e));
     if (slotIndex >= 0) network->pushSnapshot (std::move (snap));
-    return applyChanges (allowed, kOrigAuto);
+    const int n = applyChanges (allowed, kOrigAuto);
+    if (n > 0 && slotIndex >= 0) network->mixSerial.fetch_add (1);   // cambio puntual de la mezcla
+    return n;
 }
 
 void SateliteProcessor::tick()
@@ -744,6 +747,7 @@ void SateliteProcessor::tick()
             setParam ("trim", t1, kOrigAuto);
             setParam ("fader", juce::jlimit (kFaderMin, kFaderMax, f0 - (t1 - t0)), kOrigAuto);   // el nivel de salida no cambia
             lastMessage = "Gain staging listo: trim " + juce::String (t1, 1) + " dB";
+            if (slotIndex >= 0) network->mixSerial.fetch_add (1);
         }
         trimAutoState = 2;
         apvts.state.setProperty ("trimAutoDone", true, nullptr);
@@ -856,6 +860,7 @@ void SateliteProcessor::applyBalance (std::vector<BalanceEntry>& entries, const 
         if (std::fabs (newFader - s.faderDb.load()) > 0.05f) { network->send (e.id, "fader", newFader, kOrigAuto); ++changed; }
     }
     network->pushSnapshot (std::move (snap));
+    if (changed > 0) network->mixSerial.fetch_add (1);
     lastMessage = label + ": " + juce::String (changed) + " faders ajustados";
     applyCommands();
 }
