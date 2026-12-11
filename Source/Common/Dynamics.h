@@ -354,7 +354,11 @@ public:
         hp1 = hp2 = 0.0;
     }
 
-    int getLatency() const { return splitter.getLatency(); }
+    // El crossover de fase lineal agrega latencia (N muestras): solo está en la cadena
+    // cuando la multibanda está activa. Se cambia desde el hilo de mensajes.
+    int getLatency() const { return splitActive.load() ? splitter.getLatency() : 0; }
+    void setSplitActive (bool on) { splitActive.store (on); }
+    bool isSplitActive() const { return splitActive.load(); }
 
     void setSettings (const DynamicsSettings& s)
     {
@@ -369,7 +373,15 @@ public:
     void process (float* l, float* r, int n)
     {
         const bool mono = (l == r);
-        const int nb = splitter.getNumBands();
+        const bool split = splitActive.load();
+        if (split != lastSplit)
+        {
+            lastSplit = split;
+            splitter.reset();
+            std::fill (dry.begin(), dry.end(), std::array<float, 2> {});
+            dryPos = 0;
+        }
+        const int nb = split ? splitter.getNumBands() : 0;
         std::array<std::array<float, BandSplitter::kMaxBands>, 2> bo {};
         float maxGr[BandSplitter::kMaxBands] {};
         float glueMax = 0.0f;
@@ -378,11 +390,15 @@ public:
         {
             const float inL = l[i], inR = mono ? l[i] : r[i];
 
-            // dry alineado
-            auto& d = dry[(size_t) dryPos];
-            const float dl = d[0], dr = d[1];
-            d = { inL, inR };
-            dryPos = (dryPos + 1) % (int) dry.size();
+            // dry alineado con la latencia del crossover
+            float dl = inL, dr = inR;
+            if (split)
+            {
+                auto& d = dry[(size_t) dryPos];
+                dl = d[0]; dr = d[1];
+                d = { inL, inR };
+                dryPos = (dryPos + 1) % (int) dry.size();
+            }
 
             // 1 · transientes
             float xl = inL, xr = inR;
@@ -392,9 +408,9 @@ public:
                 xl *= g; xr *= g;
             }
 
-            // 2 · multibanda (siempre separa: latencia fija)
-            splitter.tick (xl, xr, bo);
-            float yl = 0.0f, yr = 0.0f;
+            // 2 · multibanda
+            float yl = split ? 0.0f : xl, yr = split ? 0.0f : xr;
+            if (split) splitter.tick (xl, xr, bo);
             for (int b = 0; b < nb; ++b)
             {
                 float bl = bo[0][(size_t) b], br = bo[1][(size_t) b];
@@ -465,5 +481,7 @@ private:
     DeEsser deess;
     std::vector<std::array<float, 2>> dry;
     int dryPos = 0;
+    std::atomic<bool> splitActive { true };
+    bool lastSplit = true;
 };
 } // namespace orbita

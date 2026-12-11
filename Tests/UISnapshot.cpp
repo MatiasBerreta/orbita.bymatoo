@@ -95,7 +95,16 @@ int main()
                  proc->loudness.integrated.load(), proc->loudness.shortTerm.load(), proc->loudness.lra.load(),
                  proc->truePeak.truePeakDb(), proc->correlation.value.load());
     snap (*ed, "ui_playing.png");
-// una captura por pestaña de módulo    int tab = 0;    for (auto* c : ed->getChildren())        if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getRadioGroupId() == 4201)        {            b->triggerClick();            pump (150);            snap (*ed, "ui_tab" + juce::String (++tab) + ".png");        }
+
+    // una captura por pestaña de módulo
+    int tab = 0;
+    for (auto* c : ed->getChildren())
+        if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getRadioGroupId() == 4201)
+        {
+            b->triggerClick();
+            pump (150);
+            snap (*ed, "ui_tab" + juce::String (++tab) + ".png");
+        }
 
     const float tp = proc->truePeak.truePeakDb();
     std::printf ("latencia %d muestras, true peak de salida %.2f dBTP (techo -1.0)\n", proc->getLatencySamples(), tp);

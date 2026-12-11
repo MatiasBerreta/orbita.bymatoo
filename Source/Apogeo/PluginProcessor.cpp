@@ -394,6 +394,7 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     grForTimer.store (0.0f);
 
     linearActive.store (eqPhase->load() > 0.5f);
+    dynamics.setSplitActive (apvts.getRawParameterValue ("mb_on")->load() > 0.5f);
     updateLinearPhase();
     const int lat = computeLatency();
     latencySamples.store (lat);
@@ -646,9 +647,11 @@ void ApogeoProcessor::processEq (juce::AudioBuffer<float>& buffer, int numCh)
 void ApogeoProcessor::updateLinearPhase()
 {
     const bool wantLinear = eqPhase->load() > 0.5f;
-    if (wantLinear != linearActive.load())
+    const bool wantSplit = apvts.getRawParameterValue ("mb_on")->load() > 0.5f;
+    if (wantLinear != linearActive.load() || wantSplit != dynamics.isSplitActive())
     {
         linearActive.store (wantLinear);
+        dynamics.setSplitActive (wantSplit);
         if (oversampler != nullptr)
         {
             const int lat = computeLatency();

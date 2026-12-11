@@ -411,6 +411,18 @@ int main()
         s = {}; s.mix = 0.0f; s.glueOn = true; s.glue.threshold = -40.0f; s.glue.ratio = 10.0f;
         runDyn (s, 1000.0, -10.0, err);
         check ("paralelo 0 %: sale el dry alineado", err, 0.0, 1.0e-6);
+        {
+            // sin multibanda: el crossover sale de la cadena (latencia 0) y la señal pasa intacta
+            orbita::DynamicsEngine e; e.prepare (sr); e.setSettings ({}); e.setSplitActive (false);
+            std::vector<float> l (4800), r (4800);
+            for (int i = 0; i < 4800; ++i) l[(size_t) i] = r[(size_t) i] = (float) (0.3 * std::sin (2.0 * pi * 440.0 * i / sr));
+            const std::vector<float> in = l;
+            e.process (l.data(), r.data(), 4800);
+            double e2 = 0.0;
+            for (int i = 0; i < 4800; ++i) e2 = std::max (e2, (double) std::fabs (l[(size_t) i] - in[(size_t) i]));
+            check ("multibanda fuera de la cadena: latencia 0", e.getLatency(), 0.0, 0.0);
+            check ("multibanda fuera de la cadena: pasa intacta", e2, 0.0, 1.0e-7);
+        }
 
         s = {}; s.deessOn = true; s.deessFreq = 7000.0f; s.deessThr = -30.0f; s.deessRange = 6.0f;
         check ("de-esser: 7 kHz fuerte recortado -6 dB", runDyn (s, 7000.0, -10.0, err), -6.0, 0.6);
