@@ -3,6 +3,7 @@
 #include "../Source/Satelite/PluginProcessor.h"
 #include "../Source/Satelite/PluginEditor.h"
 #include <cstdio>
+#include <functional>
 using satelite::EqModule;
 using satelite::LowModule;
 
@@ -329,6 +330,283 @@ int main()
         const double after = pulsePeak();
         CHECK (after > before * 1.25, "transient shaper: ataque +6 dB sube el golpe (%.3f -> %.3f)", before, after);
         setP (*p, "ts_on", 0.0f);
+    }
+    //==========================================================================
+    std::printf ("Color: saturacion y de-esser\n");
+    {
+        using namespace satelite;
+        auto p = makeProc ("ColorTest", 0xff888888);
+        // genera una señal, la procesa y devuelve la salida del último cuarto (canal izquierdo)
+        auto runSig = [&] (std::function<float (long)> gen, int blocks)
+        {
+            juce::AudioBuffer<float> b (2, kBlock);
+            std::vector<float> in, out;
+            for (int k = 0; k < blocks; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i) { const float v = gen ((long) k * kBlock + i); b.setSample (0, i, v); b.setSample (1, i, v); }
+                if (k >= blocks * 3 / 4) for (int i = 0; i < kBlock; ++i) in.push_back (b.getSample (0, i));
+                p->processBlock (b, midi);
+                if (k >= blocks * 3 / 4) for (int i = 0; i < kBlock; ++i) out.push_back (b.getSample (0, i));
+            }
+            return std::make_pair (in, out);
+        };
+        auto level = [] (const std::vector<float>& v, double hz)   // Goertzel: amplitud en dB
+        {
+            const double w = 2 * juce::MathConstants<double>::pi * hz / kSr, cw = 2 * std::cos (w);
+            double s1 = 0, s2 = 0;
+            for (float x : v) { const double s0 = x + cw * s1 - s2; s2 = s1; s1 = s0; }
+            const double mag = std::sqrt (s1 * s1 + s2 * s2 - cw * s1 * s2) * 2.0 / (double) v.size();
+            return 20.0 * std::log10 (mag + 1e-12);
+        };
+        auto rmsDb = [] (const std::vector<float>& v) { double a = 0; for (float x : v) a += x * x; return 10 * std::log10 (a / v.size() + 1e-20); };
+        auto sine = [] (double hz, double amp) { return [hz, amp] (long t) { return (float) (amp * std::sin (2 * juce::MathConstants<double>::pi * hz * t / kSr)); }; };
+
+        // apagado: transparente
+        {
+            auto r = runSig (sine (100.0, 0.5), 40);
+            double d = 0; for (size_t i = 0; i < r.first.size(); ++i) d = juce::jmax (d, (double) std::fabs (r.first[i] - r.second[i]));
+            CHECK (d < 1e-6, "color apagado: salida identica (%.2g)", d);
+        }
+        // cinta: armónicos impares, nivel compensado
+        setP (*p, "sat_on", 1.0f); setP (*p, "sat_mode", 0.0f); setP (*p, "sat_drive", 12.0f); setP (*p, "sat_mix", 100.0f);
+        setP (*p, "sat_tone", 0.0f); setP (*p, "sat_comp", 1.0f);
+        {
+            auto r = runSig (sine (100.0, 0.5), 900);   // ~10 s: la compensación fina converge
+            const double h1 = level (r.second, 100.0), h3 = level (r.second, 300.0), h2 = level (r.second, 200.0);
+            CHECK (h3 - h1 > -40.0 && h3 - h1 < -10.0, "cinta: 3er armonico a %.1f dB del fundamental", h3 - h1);
+            CHECK (h2 - h1 < -60.0, "cinta: simetrica, sin 2do armonico (%.1f dB)", h2 - h1);
+            const double dl = rmsDb (r.second) - rmsDb (r.first);
+            CHECK (std::fabs (dl) < 1.0, "cinta: nivel compensado (%.2f dB)", dl);
+        }
+        // válvula: armónicos pares
+        setP (*p, "sat_mode", 1.0f);
+        {
+            auto r = runSig (sine (100.0, 0.5), 200);
+            const double h1 = level (r.second, 100.0), h2 = level (r.second, 200.0);
+            CHECK (h2 - h1 > -40.0, "valvula: 2do armonico a %.1f dB (calidez)", h2 - h1);
+            double mean = 0; for (float x : r.second) mean += x; mean /= (double) r.second.size();
+            CHECK (std::fabs (mean) < 0.002, "valvula: sin continua (%.4f)", mean);
+        }
+        // aliasing: 7 kHz con drive alto, la ADAA mantiene el alias en 3*7k-48k (=27 kHz -> 21 kHz) bajo
+        setP (*p, "sat_mode", 2.0f); setP (*p, "sat_drive", 18.0f);
+        {
+            auto r = runSig (sine (7000.0, 0.5), 200);
+            const double h1 = level (r.second, 7000.0);
+            double worst = -300;
+            for (double f : { 1000.0, 3000.0, 5000.0, 11000.0 }) worst = juce::jmax (worst, level (r.second, f) - h1);
+            CHECK (worst < -35.0, "transistor 18 dB a 7 kHz: aliasing en zonas inarmonicas %.1f dB", worst);
+        }
+        setP (*p, "sat_on", 0.0f); setP (*p, "sat_drive", 3.0f);
+        runSig (sine (100.0, 0.0), 10);
+
+        // de-esser: voz (300 Hz) con eses (ráfagas de 7 kHz)
+        setP (*p, "ds_on", 1.0f); setP (*p, "ds_freq", 5000.0f); setP (*p, "ds_thr", -8.0f); setP (*p, "ds_range", 10.0f);
+        {
+            auto r = runSig (sine (300.0, 0.3), 60);
+            double d = 0; for (size_t i = 0; i < r.first.size(); ++i) d = juce::jmax (d, (double) std::fabs (r.first[i] - r.second[i]));
+            CHECK (d < 0.003, "de-esser: la voz sin eses no se toca (dif max %.4f)", d);
+        }
+        auto ess = [] (long t)
+        {
+            const double v = 0.1 * std::sin (2 * juce::MathConstants<double>::pi * 300.0 * t / kSr);
+            const double es = 0.3 * std::sin (2 * juce::MathConstants<double>::pi * 7000.0 * t / kSr);
+            return (float) (v + es);
+        };
+        {
+            auto r = runSig (ess, 60);
+            const double red = level (r.second, 7000.0) - level (r.first, 7000.0);
+            const double voice = level (r.second, 300.0) - level (r.first, 300.0);
+            CHECK (red < -5.0, "de-esser: la ese baja %.1f dB", red);
+            CHECK (std::fabs (voice) < 0.5, "de-esser: la voz debajo queda (%.2f dB)", voice);
+            CHECK (p->color.dsNow.load() < -5.0f, "de-esser: medidor %.1f dB", p->color.dsNow.load());
+        }
+        setP (*p, "ds_on", 0.0f);
+
+        // auto: voz con de-esser, hat sin color, bajo con válvula
+        AutoContext c; c.type = kVoz;
+        auto has = [] (const Changes& ch, const char* id, float v) { for (auto& x : ch) if (x.first == id) return std::fabs (x.second - v) < 0.01f; return false; };
+        CHECK (has (ColorModule::autoSettings (c), "ds_on", 1.0f), "auto color: la voz lleva de-esser");
+        c.type = kHatPerc;
+        CHECK (has (ColorModule::autoSettings (c), "sat_on", 0.0f), "auto color: hats sin saturacion");
+        c.type = kBajo;
+        CHECK (has (ColorModule::autoSettings (c), "sat_mode", 1.0f), "auto color: bajo con valvula (armonicos)");
+    }
+    //==========================================================================
+    std::printf ("Estereo: paneo, ancho, correlacion, reparto\n");
+    {
+        using namespace satelite;
+        auto p = makeProc ("StereoTest", 0xff888888);
+        // L y R independientes; devuelve la última muestra procesada de cada lado y corre 30 bloques
+        auto run = [&] (float l, float r, int blocks = 30)
+        {
+            juce::AudioBuffer<float> b (2, kBlock);
+            for (int k = 0; k < blocks; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i) { b.setSample (0, i, l); b.setSample (1, i, r); }
+                p->processBlock (b, midi);
+            }
+            return std::make_pair (b.getSample (0, kBlock - 1), b.getSample (1, kBlock - 1));
+        };
+        auto o = run (0.5f, 0.1f);
+        CHECK (std::fabs (o.first - 0.5f) < 1e-6f && std::fabs (o.second - 0.1f) < 1e-6f, "estereo neutro: no toca nada");
+        setP (*p, "width", 0.0f);
+        o = run (0.5f, 0.1f);
+        CHECK (std::fabs (o.first - 0.3f) < 1e-4f && std::fabs (o.second - 0.3f) < 1e-4f, "ancho 0 %%: mono (%.3f / %.3f)", o.first, o.second);
+        setP (*p, "width", 200.0f);
+        o = run (0.5f, 0.1f);
+        CHECK (std::fabs (o.first - 0.7f) < 1e-4f && std::fabs (o.second + 0.1f) < 1e-4f, "ancho 200 %%: Side x2 (%.3f / %.3f)", o.first, o.second);
+        setP (*p, "width", 100.0f); setP (*p, "pan", 100.0f);
+        o = run (0.5f, 0.5f);
+        CHECK (std::fabs (o.first) < 1e-4f && std::fabs (o.second - 0.5f) < 1e-4f, "paneo 100 R: izquierda muda, derecha en 0 dB");
+        setP (*p, "pan", -50.0f);
+        o = run (0.5f, 0.5f);
+        CHECK (std::fabs (o.first - 0.5f) < 1e-4f && std::fabs (o.second - 0.5f * std::cos (0.25 * juce::MathConstants<double>::pi)) < 1e-3f,
+               "paneo 50 L: derecha -3 dB (%.3f)", o.second);
+        setP (*p, "pan", 0.0f);
+        // correlación con una señal alterna (no continua)
+        auto runSine = [&] (bool invert)
+        {
+            juce::AudioBuffer<float> b (2, kBlock);
+            double ph = 0;
+            for (int k = 0; k < 200; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i) { ph += 0.05; const float v = (float) (0.3 * std::sin (ph)); b.setSample (0, i, v); b.setSample (1, i, invert ? -v : v); }
+                p->processBlock (b, midi);
+            }
+        };
+        runSine (false);
+        CHECK (p->stereo.corrIn.load() > 0.98f, "correlacion mono: %.2f", p->stereo.corrIn.load());
+        p->stereo.resetLearning();
+        runSine (true);
+        CHECK (p->stereo.corrIn.load() < -0.98f, "correlacion fase invertida: %.2f", p->stereo.corrIn.load());
+        p->runAuto (SateliteProcessor::kAutoStereo, "test");
+        CHECK (p->getParam ("width") <= 70.5f, "auto estereo: fuente en contrafase, ancho cerrado a %.0f %%", p->getParam ("width"));
+    }
+    {
+        // dos percusiones en la Red: se reparten en el panorama; el kick queda al centro
+        using namespace satelite;
+        auto a = makeProc ("Perc 1", 0xff00ff00);
+        auto b2 = makeProc ("Perc 2", 0xff00ff00);
+        auto k = makeProc ("Kick", 0xffff0000);
+        CHECK (a->getType() == kHatPerc && b2->getType() == kHatPerc, "'Perc' se reconoce como percusion");
+        a->runAuto (SateliteProcessor::kAutoStereo, "t"); b2->runAuto (SateliteProcessor::kAutoStereo, "t"); k->runAuto (SateliteProcessor::kAutoStereo, "t");
+        const float pa = a->getParam ("pan"), pb = b2->getParam ("pan");
+        CHECK (pa * pb < 0.0f && std::fabs (std::fabs (pa) - 40.0f) < 0.5f, "percusiones repartidas: %.0f / %.0f", pa, pb);
+        CHECK (std::fabs (k->getParam ("pan")) < 0.01f && std::fabs (k->getParam ("width") - 100.0f) < 0.01f, "kick al centro, ancho 100 %%");
+    }
+    //==========================================================================
+    std::printf ("Espacio: reverb, pre-delay, delay al BPM, ducking de colas\n");
+    {
+        using namespace satelite;
+        auto p = makeProc ("SpaceTest", 0xff888888);
+        p->useTestHost = true; p->testHost.bpm = 120.0; p->testHost.playing = true;
+        // procesa 'total' muestras de una señal y devuelve el retorno (salida - entrada) de cada canal
+        auto wetOf = [&] (std::function<float (long)> gen, long total)
+        {
+            std::array<std::vector<float>, 2> wet;
+            juce::AudioBuffer<float> b (2, kBlock);
+            for (long t0 = 0; t0 < total; t0 += kBlock)
+            {
+                std::vector<float> in ((size_t) kBlock);
+                for (int i = 0; i < kBlock; ++i) { in[(size_t) i] = gen (t0 + i); b.setSample (0, i, in[(size_t) i]); b.setSample (1, i, in[(size_t) i]); }
+                p->processBlock (b, midi);
+                for (int c = 0; c < 2; ++c) for (int i = 0; i < kBlock; ++i) wet[(size_t) c].push_back (b.getSample (c, i) - in[(size_t) i]);
+            }
+            return wet;
+        };
+        auto silence = [&] { wetOf ([] (long) { return 0.0f; }, (long) (kSr * 1)); };
+        auto impulse = [] (long t) { return t == 0 ? 0.5f : 0.0f; };
+        auto energyDb = [] (const std::vector<float>& v, double t0, double t1)
+        {
+            double e = 0; long n = 0;
+            for (long i = (long) (t0 * kSr); i < (long) (t1 * kSr) && i < (long) v.size(); ++i, ++n) e += v[(size_t) i] * (double) v[(size_t) i];
+            return 10 * std::log10 (e / juce::jmax (1L, n) + 1e-30);
+        };
+
+        setP (*p, "rv_on", 1.0f); setP (*p, "rv_send", 0.0f); setP (*p, "rv_decay", 1.0f); setP (*p, "rv_size", 60.0f);
+        setP (*p, "rv_pre", 0.0f); setP (*p, "rv_presync", 0.0f); setP (*p, "rv_hp", 20.0f); setP (*p, "rv_lp", 20000.0f);
+        setP (*p, "rv_damp", 20000.0f); setP (*p, "rv_duck", 0.0f);
+        wetOf ([] (long) { return 0.0f; }, 4096);   // fundido de entrada
+        {
+            auto w = wetOf (impulse, (long) (kSr * 2.0));
+            const double e1 = energyDb (w[0], 0.20, 0.30), e2 = energyDb (w[0], 0.70, 0.80);
+            const double slope = (e2 - e1) / 0.5;   // dB/s; RT60 = 1 s -> -60 dB/s
+            CHECK (slope < -45.0 && slope > -80.0, "reverb decay 1 s: caida %.1f dB/s (teorico -60)", slope);
+            double corr = 0, el = 0, er = 0;
+            for (long i = (long) (0.1 * kSr); i < (long) (0.6 * kSr); ++i) { corr += w[0][(size_t) i] * (double) w[1][(size_t) i]; el += w[0][(size_t) i] * (double) w[0][(size_t) i]; er += w[1][(size_t) i] * (double) w[1][(size_t) i]; }
+            const double c = corr / std::sqrt (el * er + 1e-30);
+            CHECK (std::fabs (c) < 0.6, "reverb estereo: L/R decorrelados (%.2f)", c);
+        }
+        silence();
+        // pre-delay 100 ms: nada antes
+        setP (*p, "rv_pre", 100.0f);
+        silence();
+        {
+            auto w = wetOf (impulse, (long) (kSr * 0.5));
+            long first = -1;
+            for (size_t i = 0; i < w[0].size(); ++i) if (std::fabs (w[0][i]) > 1e-5f) { first = (long) i; break; }
+            CHECK (first >= (long) (0.1 * kSr), "pre-delay 100 ms: el retorno arranca en %.1f ms", 1000.0 * first / kSr);
+        }
+        setP (*p, "rv_presync", 3.0f);   // 1/16 a 120 BPM = 125 ms
+        wetOf ([] (long) { return 0.0f; }, 2048);
+        CHECK (std::fabs (p->space.preDelayMs.load() - 125.0f) < 0.5f, "pre-delay sincronizado 1/16 a 120 BPM: %.1f ms", p->space.preDelayMs.load());
+        setP (*p, "rv_presync", 0.0f); setP (*p, "rv_pre", 0.0f);
+        // sin graves: el retorno de 50 Hz casi no existe
+        setP (*p, "rv_hp", 400.0f);
+        silence();
+        {
+            auto sine = [] (double hz) { return [hz] (long t) { return (float) (0.3 * std::sin (2 * juce::MathConstants<double>::pi * hz * t / kSr)); }; };
+            const double low = energyDb (wetOf (sine (50.0), (long) kSr)[0], 0.5, 1.0);
+            silence();
+            const double mid = energyDb (wetOf (sine (2000.0), (long) kSr)[0], 0.5, 1.0);
+            CHECK (mid - low > 25.0, "reverb sin graves: 50 Hz %.1f dB por debajo de 2 kHz", mid - low);
+        }
+        // ducking de colas: con la pista sonando fuerte, el retorno baja
+        setP (*p, "rv_hp", 20.0f); setP (*p, "rv_duck", 12.0f);
+        {
+            auto noiseBurst = [] (long t) { juce::Random r ((juce::int64) t * 7919); return (t % 48000) < 24000 ? (float) (0.4 * (r.nextFloat() * 2 - 1)) : 0.0f; };
+            wetOf (noiseBurst, (long) (kSr * 0.5));
+            CHECK (p->space.duckNow.load() < -10.0f, "ducking de colas con la pista sonando: %.1f dB", p->space.duckNow.load());
+        }
+        setP (*p, "rv_on", 0.0f); setP (*p, "rv_duck", 0.0f);
+        silence();
+
+        // delay 1/4 a 120 BPM = 500 ms
+        setP (*p, "dl_on", 1.0f); setP (*p, "dl_send", 0.0f); setP (*p, "dl_time", 7.0f); setP (*p, "dl_fb", 50.0f); setP (*p, "dl_pp", 0.0f);
+        setP (*p, "dl_hp", 20.0f); setP (*p, "dl_lp", 20000.0f); setP (*p, "dl_duck", 0.0f);
+        wetOf ([] (long) { return 0.0f; }, 8192);
+        {
+            auto w = wetOf (impulse, (long) (kSr * 1.2));
+            size_t pk = 0;
+            for (size_t i = 0; i < (size_t) (0.75 * kSr); ++i) if (std::fabs (w[0][i]) > std::fabs (w[0][pk])) pk = i;
+            CHECK (std::abs ((long) pk - 24000) <= 2, "delay 1/4 a 120 BPM: eco en %.1f ms", 1000.0 * pk / kSr);
+            size_t pk2 = (size_t) (0.75 * kSr);
+            for (size_t i = pk2; i < w[0].size(); ++i) if (std::fabs (w[0][i]) > std::fabs (w[0][pk2])) pk2 = i;
+            const double ratio = std::fabs (w[0][pk2]) / std::fabs (w[0][pk]);
+            CHECK (std::abs ((long) pk2 - 48000) <= 3 && ratio > 0.2 && ratio < 0.6, "realimentacion 50 %%: segundo eco en %.0f ms a %.2f", 1000.0 * pk2 / kSr, ratio);
+        }
+        silence(); silence();
+        setP (*p, "dl_pp", 1.0f);
+        silence();
+        {
+            auto w = wetOf (impulse, (long) (kSr * 1.2));
+            const float l1 = std::fabs (w[0][24000]), r1 = std::fabs (w[1][24000]), r2 = std::fabs (w[1][48000]);
+            CHECK (l1 > 0.1f && r1 < 1e-4f && r2 > 0.03f, "ping-pong: primer eco a la izquierda, segundo a la derecha");
+        }
+        setP (*p, "dl_on", 0.0f);
+
+        // automático: planos de profundidad
+        AutoContext c; c.bpm = 140.0;
+        auto get = [] (const Changes& ch, const char* id) { for (auto& x : ch) if (x.first == id) return x.second; return -999.0f; };
+        c.type = kKick;
+        CHECK (get (SpaceModule::autoSettings (c), "rv_on") == 0.0f, "auto espacio: kick seco");
+        c.type = kVoz;
+        const auto v = SpaceModule::autoSettings (c);
+        c.type = kPad;
+        const auto pd = SpaceModule::autoSettings (c);
+        CHECK (get (v, "rv_on") == 1.0f && get (v, "dl_on") == 1.0f && get (v, "rv_presync") > 0.0f, "auto espacio: voz con reverb, delay y pre-delay sincronizado");
+        CHECK (get (pd, "rv_send") > get (v, "rv_send") && get (pd, "rv_decay") > get (v, "rv_decay") && get (pd, "rv_lp") < get (v, "rv_lp") + 0.1f,
+               "auto espacio: el pad va al fondo (mas envio, mas cola, mas oscuro)");
     }
     {
         // anti-choque: voz (manda) y pad en la misma zona

@@ -511,6 +511,235 @@ void DynPage::paint (juce::Graphics& g)
 }
 
 //==============================================================================
+ColorPage::ColorPage (SateliteProcessor& p)
+    : proc (p),
+      dsOn (p.apvts, "ds_on", "DE-ESSER"), satOn (p.apvts, "sat_on", "SATURACION"), satComp (p.apvts, "sat_comp", "COMPENSAR NIVEL"),
+      satMode (p.apvts, "sat_mode"),
+      dsFreq (p.apvts, "ds_freq", "DESDE", hz()), dsThr (p.apvts, "ds_thr", "UMBRAL", dbf()), dsRange (p.apvts, "ds_range", "RANGO", dbf()),
+      satDrive (p.apvts, "sat_drive", "DRIVE", dbf()),
+      satMix (p.apvts, "sat_mix", "MEZCLA", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
+      satTone (p.apvts, "sat_tone", "TONO", [] (double v) { return fmtDb (v); })
+{
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &dsOn, &satOn, &satComp, &satMode, &dsFreq, &dsThr, &dsRange,
+                                                                       &satDrive, &satMix, &satTone, &autoBtn })
+        addAndMakeVisible (c);
+    autoBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoColor, "Auto color: " + proc.getInstanceName()); };
+}
+
+void ColorPage::resized()
+{
+    auto r = getLocalBounds().reduced (12);
+    auto top = r.removeFromTop (22);
+    autoBtn.setBounds (top.removeFromRight (90));
+    r.removeFromTop (6);
+    const int kw = 62;
+    dsArea = r.removeFromTop (120);
+    {
+        auto a = dsArea;
+        auto head = a.removeFromTop (24);
+        dsOn.setBounds (head.removeFromLeft (110));
+        dsMeter = head.removeFromRight (180).reduced (0, 6);
+        a.removeFromTop (4);
+        KnobRow::layout (a.removeFromLeft (3 * (kw + 6)), { &dsFreq, &dsThr, &dsRange }, kw);
+    }
+    r.removeFromTop (10);
+    satArea = r.removeFromTop (120);
+    {
+        auto a = satArea;
+        auto head = a.removeFromTop (24);
+        satOn.setBounds (head.removeFromLeft (120));
+        head.removeFromLeft (6);
+        satMode.setBounds (head.removeFromLeft (140));
+        head.removeFromLeft (6);
+        satComp.setBounds (head.removeFromLeft (150));
+        satMeter = head.removeFromRight (180).reduced (0, 6);
+        a.removeFromTop (4);
+        KnobRow::layout (a.removeFromLeft (3 * (kw + 6)), { &satDrive, &satMix, &satTone }, kw);
+    }
+}
+
+void ColorPage::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds().toFloat(), "COLOR");
+    auto bar = [&g] (juce::Rectangle<int> r, float db, float full, juce::Colour col, const juce::String& label)
+    {
+        if (r.isEmpty()) return;
+        g.setColour (C::bg);
+        g.fillRoundedRectangle (r.toFloat(), 3.0f);
+        g.setColour (col);
+        g.fillRoundedRectangle (r.toFloat().withWidth (r.getWidth() * juce::jlimit (0.0f, 1.0f, std::fabs (db) / full)), 3.0f);
+        g.setColour (C::text);
+        g.setFont (font (10.0f));
+        g.drawText (label + " " + juce::String (db, 1) + " dB", r, juce::Justification::centred);
+    };
+    bar (dsMeter, proc.color.dsNow.load(), 12.0f, C::warn, "SIBILANCIA");
+    bar (satMeter, proc.color.satNow.load(), 6.0f, C::accent, "COLOR");
+    g.setColour (C::grid);
+    g.drawHorizontalLine (satArea.getY() - 5, (float) satArea.getX(), (float) satArea.getRight());
+    g.setColour (C::textDim);
+    g.setFont (font (11.0f));
+    const int textX = 3 * 68 + 30;
+    g.drawFittedText ("Cinta: redondea picos, suave. Valvula: armonicos pares, calidez. Transistor: mas presencia y mordida. "
+                      "Sin sobremuestreo (antialiasing por antiderivada): latencia 0.",
+                      satArea.withTrimmedTop (34).withTrimmedLeft (textX).withTrimmedRight (10), juce::Justification::topLeft, 4);
+    g.drawFittedText ("Deteccion relativa: actua cuando la banda alta se acerca al nivel total (las eses), sin importar el volumen de la pista.",
+                      dsArea.withTrimmedTop (34).withTrimmedLeft (textX).withTrimmedRight (10), juce::Justification::topLeft, 4);
+}
+
+//==============================================================================
+StereoPage::StereoPage (SateliteProcessor& p)
+    : proc (p),
+      pan (p.apvts, "pan", "PANEO", [] (double v) { const int i = juce::roundToInt (v); return i == 0 ? juce::String ("C") : (i < 0 ? juce::String (-i) + " L" : juce::String (i) + " R"); }),
+      width (p.apvts, "width", "ANCHO", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; })
+{
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &pan, &width, &autoBtn, &centreBtn })
+        addAndMakeVisible (c);
+    autoBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoStereo, "Auto estereo: " + proc.getInstanceName()); };
+    centreBtn.onClick = [this] { proc.setParam ("pan", 0.0f); proc.setParam ("width", 100.0f); };
+}
+
+void StereoPage::resized()
+{
+    auto r = getLocalBounds().reduced (12);
+    auto top = r.removeFromTop (22);
+    autoBtn.setBounds (top.removeFromRight (90));
+    top.removeFromRight (6);
+    centreBtn.setBounds (top.removeFromRight (90));
+    r.removeFromTop (10);
+    knobArea = r.removeFromTop (110);
+    KnobRow::layout (knobArea.withWidth (2 * 90), { &pan, &width }, 80);
+    r.removeFromTop (14);
+    corrInArea = r.removeFromTop (26).withWidth (juce::jmin (520, r.getWidth()));
+    r.removeFromTop (10);
+    corrOutArea = r.removeFromTop (26).withWidth (corrInArea.getWidth());
+    r.removeFromTop (14);
+    infoArea = r.removeFromTop (60);
+}
+
+void StereoPage::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds().toFloat(), "ESTEREO");
+    auto corrBar = [&g] (juce::Rectangle<int> r, float corr, const juce::String& label)
+    {
+        auto lab = r.removeFromLeft (90);
+        g.setColour (C::textDim);
+        g.setFont (font (11.0f));
+        g.drawText (label, lab, juce::Justification::centredLeft);
+        g.setColour (C::bg);
+        g.fillRoundedRectangle (r.toFloat(), 3.0f);
+        const float cx = (float) r.getCentreX(), v = juce::jlimit (-1.0f, 1.0f, corr);
+        const float x = cx + v * r.getWidth() * 0.5f;
+        g.setColour (v < 0.0f ? C::warn : C::accent);
+        g.fillRoundedRectangle (juce::Rectangle<float> (juce::jmin (cx, x), (float) r.getY() + 3.0f, std::fabs (x - cx), (float) r.getHeight() - 6.0f), 2.0f);
+        g.setColour (C::grid);
+        g.drawVerticalLine ((int) cx, (float) r.getY(), (float) r.getBottom());
+        g.setColour (C::text);
+        g.setFont (font (10.0f));
+        g.drawText ("-1", r.reduced (6, 0), juce::Justification::centredLeft);
+        g.drawText ("+1", r.reduced (6, 0), juce::Justification::centredRight);
+        g.drawText (juce::String (corr, 2), r, juce::Justification::centred);
+    };
+    corrBar (corrInArea, proc.stereo.corrIn.load(), "CORREL. ENTRADA");
+    corrBar (corrOutArea, proc.stereo.corrOut.load(), "CORREL. SALIDA");
+    g.setColour (C::textDim);
+    g.setFont (font (11.0f));
+    const float lc = proc.stereo.longCorrelationIn();
+    juce::String info = "Correlacion +1 = mono, 0 = muy abierto, negativa = se cancela en mono (revisar fase).";
+    if (lc < 0.0f) info << "\nOjo: la entrada promedia " << juce::String (lc, 2) << ". El automatico cierra el ancho.";
+    info << "\nLos graves se vuelven mono en la pestana GRAVES, despues del ancho.";
+    g.drawFittedText (info, infoArea, juce::Justification::topLeft, 4);
+}
+
+//==============================================================================
+SpacePage::SpacePage (SateliteProcessor& p)
+    : proc (p),
+      rvOn (p.apvts, "rv_on", "REVERB"), dlOn (p.apvts, "dl_on", "DELAY"), dlPp (p.apvts, "dl_pp", "PING-PONG"),
+      preSync (p.apvts, "rv_presync"), dlTime (p.apvts, "dl_time"),
+      rvSend (p.apvts, "rv_send", "ENVIO", dbf()), rvDecay (p.apvts, "rv_decay", "DECAY", [] (double v) { return juce::String (v, 2) + " s"; }),
+      rvSize (p.apvts, "rv_size", "TAMANO", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
+      rvDamp (p.apvts, "rv_damp", "AMORTIG.", hz()), rvPre (p.apvts, "rv_pre", "PRE-DELAY", ms()),
+      rvHp (p.apvts, "rv_hp", "SIN GRAVES", hz()), rvLp (p.apvts, "rv_lp", "SIN AGUDOS", hz()),
+      rvDuck (p.apvts, "rv_duck", "DUCKING", dbf()),
+      rvWidth (p.apvts, "rv_width", "ANCHO", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
+      dlSend (p.apvts, "dl_send", "ENVIO", dbf()),
+      dlFb (p.apvts, "dl_fb", "REALIM.", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
+      dlHp (p.apvts, "dl_hp", "SIN GRAVES", hz()), dlLp (p.apvts, "dl_lp", "SIN AGUDOS", hz()), dlDuck (p.apvts, "dl_duck", "DUCKING", dbf())
+{
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &rvOn, &dlOn, &dlPp, &preSync, &dlTime, &rvSend, &rvDecay, &rvSize, &rvDamp,
+                                                                       &rvPre, &rvHp, &rvLp, &rvDuck, &rvWidth, &dlSend, &dlFb, &dlHp, &dlLp,
+                                                                       &dlDuck, &autoBtn })
+        addAndMakeVisible (c);
+    autoBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoSpace, "Auto espacio: " + proc.getInstanceName()); };
+}
+
+void SpacePage::resized()
+{
+    auto r = getLocalBounds().reduced (12);
+    auto top = r.removeFromTop (22);
+    autoBtn.setBounds (top.removeFromRight (90));
+    r.removeFromTop (6);
+    const int kw = 62;
+    rvArea = r.removeFromTop (124);
+    {
+        auto a = rvArea;
+        auto head = a.removeFromTop (24);
+        rvOn.setBounds (head.removeFromLeft (100));
+        head.removeFromLeft (8);
+        preSync.setBounds (head.removeFromLeft (110));
+        head.removeFromLeft (10);
+        rvInfo = head.removeFromLeft (260);
+        duckMeter = head.removeFromRight (170).reduced (0, 6);
+        a.removeFromTop (4);
+        KnobRow::layout (a, { &rvSend, &rvDecay, &rvSize, &rvDamp, &rvPre, &rvHp, &rvLp, &rvDuck, &rvWidth }, kw);
+    }
+    r.removeFromTop (10);
+    dlArea = r.removeFromTop (124);
+    {
+        auto a = dlArea;
+        auto head = a.removeFromTop (24);
+        dlOn.setBounds (head.removeFromLeft (100));
+        head.removeFromLeft (8);
+        dlTime.setBounds (head.removeFromLeft (130));
+        head.removeFromLeft (8);
+        dlPp.setBounds (head.removeFromLeft (110));
+        head.removeFromLeft (10);
+        dlInfo = head.removeFromLeft (260);
+        a.removeFromTop (4);
+        KnobRow::layout (a.removeFromLeft (5 * (kw + 6)), { &dlSend, &dlFb, &dlHp, &dlLp, &dlDuck }, kw);
+    }
+}
+
+void SpacePage::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds().toFloat(), "ESPACIO");
+    g.setColour (C::textDim);
+    g.setFont (font (11.0f));
+    g.drawText ("pre-delay " + juce::String (proc.space.preDelayMs.load(), 1) + " ms", rvInfo, juce::Justification::centredLeft);
+    const double bpm = proc.hostBpm.load();
+    g.drawText ("tiempo " + juce::String (proc.space.delayMs.load(), 1) + " ms" + (bpm > 0.0 ? "  (" + juce::String (bpm, 1) + " BPM)" : juce::String ("  (120 BPM por defecto)")),
+                dlInfo, juce::Justification::centredLeft);
+    if (! duckMeter.isEmpty())
+    {
+        const float d = proc.space.duckNow.load();
+        g.setColour (C::bg);
+        g.fillRoundedRectangle (duckMeter.toFloat(), 3.0f);
+        g.setColour (C::accent2);
+        g.fillRoundedRectangle (duckMeter.toFloat().withWidth (duckMeter.getWidth() * juce::jlimit (0.0f, 1.0f, -d / 24.0f)), 3.0f);
+        g.setColour (C::text);
+        g.setFont (font (10.0f));
+        g.drawText ("COLAS " + juce::String (d, 1) + " dB", duckMeter, juce::Justification::centred);
+    }
+    g.setColour (C::grid);
+    g.drawHorizontalLine (dlArea.getY() - 5, (float) dlArea.getX(), (float) dlArea.getRight());
+    g.setColour (C::textDim);
+    g.setFont (font (11.0f));
+    auto info = getLocalBounds().reduced (12).withTop (dlArea.getBottom() + 10);
+    g.drawFittedText ("Los retornos se suman dentro de la pista (antes del fader). Sin graves desde el envio: la cola no ensucia el low end. "
+                      "El ducking baja las colas mientras la pista suena y las abre en los huecos.",
+                      info, juce::Justification::topLeft, 3);
+}
+
+//==============================================================================
 LowPage::LowPage (SateliteProcessor& p)
     : proc (p),
       duckOn (p.apvts, "duck_on", "DUCKING"), duckLow (p.apvts, "duck_low", "SOLO GRAVES"), monoOn (p.apvts, "mono_on", "GRAVES EN MONO"),

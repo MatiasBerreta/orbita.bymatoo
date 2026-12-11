@@ -122,6 +122,61 @@ private:
 };
 
 //==============================================================================
+// COLOR: de-esser (antes del compresor) y saturación cinta / válvula / transistor.
+class ColorPage : public Page
+{
+public:
+    explicit ColorPage (SateliteProcessor& p);
+    void refresh() override { repaint(); }
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    SateliteProcessor& proc;
+    Toggle dsOn, satOn, satComp;
+    ChoiceBox satMode;
+    Knob dsFreq, dsThr, dsRange, satDrive, satMix, satTone;
+    juce::TextButton autoBtn { "AUTO" };
+    juce::Rectangle<int> dsArea, satArea, dsMeter, satMeter;
+};
+
+//==============================================================================
+// ESTÉREO: paneo, ancho M/S y correlación de entrada y salida.
+class StereoPage : public Page
+{
+public:
+    explicit StereoPage (SateliteProcessor& p);
+    void refresh() override { repaint(); }
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    SateliteProcessor& proc;
+    Knob pan, width;
+    juce::TextButton autoBtn { "AUTO" }, centreBtn { "CENTRO" };
+    juce::Rectangle<int> knobArea, corrInArea, corrOutArea, infoArea;
+};
+
+//==============================================================================
+// ESPACIO: reverb y delay internos (BPM), pre-delay, EQ del retorno y ducking de colas.
+class SpacePage : public Page
+{
+public:
+    explicit SpacePage (SateliteProcessor& p);
+    void refresh() override { repaint(); }
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    SateliteProcessor& proc;
+    Toggle rvOn, dlOn, dlPp;
+    ChoiceBox preSync, dlTime;
+    Knob rvSend, rvDecay, rvSize, rvDamp, rvPre, rvHp, rvLp, rvDuck, rvWidth, dlSend, dlFb, dlHp, dlLp, dlDuck;
+    juce::TextButton autoBtn { "AUTO" };
+    juce::Rectangle<int> rvArea, dlArea, rvInfo, dlInfo, duckMeter;
+};
+
+//==============================================================================
 // GRAVES: ducking (sidechain / groove del kick / voz), fase kick-bajo, mono, tonalidad.
 class LowPage : public Page
 {

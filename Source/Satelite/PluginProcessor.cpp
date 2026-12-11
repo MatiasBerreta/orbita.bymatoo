@@ -29,6 +29,9 @@ SateliteProcessor::SateliteProcessor()
     clean.attach (apvts);
     eq.attach (apvts);
     dyn.attach (apvts);
+    color.attach (apvts);
+    stereo.attach (apvts);
+    space.attach (apvts);
     low.attach (apvts);
 
     apvts.state.setProperty ("name", "SATELITE", nullptr);
@@ -73,6 +76,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout SateliteProcessor::createLay
     CleanModule::addParams (l);
     EqModule::addParams (l);
     DynModule::addParams (l);
+    ColorModule::addParams (l);
+    StereoModule::addParams (l);
+    SpaceModule::addParams (l);
     LowModule::addParams (l);
     return l;
 }
@@ -100,6 +106,9 @@ void SateliteProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     clean.prepare (sr, samplesPerBlock);
     eq.prepare (sr, samplesPerBlock);
     dyn.prepare (sr, samplesPerBlock);
+    color.prepare (sr, samplesPerBlock);
+    stereo.prepare (sr, samplesPerBlock);
+    space.prepare (sr, samplesPerBlock);
     low.prepare (sr, samplesPerBlock);
     inGain.reset (sr, 0.02);
     outGain.reset (sr, 0.02);
@@ -196,7 +205,14 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     eq.process (x, numCh, n);
 
     // ---- 4 DINÁMICA (transientes, compresor/paralela, multibanda, clipper)
+    color.processDeEss (x, numCh, n);   // de-esser antes de comprimir
     dyn.process (x, numCh, n);
+
+    // ---- 6 COLOR: saturación (cinta / válvula / transistor)
+    color.processSat (x, numCh, n);
+
+    // ---- 7 ESTÉREO: paneo y ancho (antes de graves: el mono de graves corrige lo que abra el ancho)
+    stereo.process (x, numCh, n);
 
     // ---- 5 GRAVES (fase, groove del kick, ducking, mono)
     {
@@ -209,6 +225,9 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         }
         low.process (x, numCh, n, sc, scCh, host, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex, cachedType.load());
     }
+
+    // ---- 8 ESPACIO: reverb y delay internos (retorno sumado antes del fader, como un envío post-fader)
+    space.process (x, numCh, n, host.bpm);
 
     // ---- FADER + mute
     outGain.setTargetValue (faderToGain (fader()) * (mute.on() ? 0.0f : 1.0f));
@@ -295,6 +314,7 @@ void SateliteProcessor::resetMeasurement()
     analyzer.reset();
     clean.gate.resetHistogram();
     low.resetLearning();
+    stereo.resetLearning();
 }
 
 void SateliteProcessor::applyCommands()
@@ -366,6 +386,12 @@ void SateliteProcessor::runAuto (int modules, const juce::String& label, juce::u
         for (auto& c : EqModule::autoSettings (ctx)) all.push_back (c);
     if (modules & kAutoDyn)
         for (auto& c : DynModule::autoSettings (ctx)) all.push_back (c);
+    if (modules & kAutoColor)
+        for (auto& c : ColorModule::autoSettings (ctx)) all.push_back (c);
+    if (modules & kAutoStereo)
+        for (auto& c : StereoModule::autoSettings (ctx, stereo, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex)) all.push_back (c);
+    if (modules & kAutoSpace)
+        for (auto& c : SpaceModule::autoSettings (ctx)) all.push_back (c);
     if (modules & kAutoLow)
         for (auto& c : LowModule::autoSettings (ctx, low, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex)) all.push_back (c);
 

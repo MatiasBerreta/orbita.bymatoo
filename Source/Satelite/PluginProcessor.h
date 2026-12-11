@@ -11,6 +11,9 @@
 #include "Modules/CleanModule.h"
 #include "Modules/EqModule.h"
 #include "Modules/DynModule.h"
+#include "Modules/ColorModule.h"
+#include "Modules/StereoModule.h"
+#include "Modules/SpaceModule.h"
 #include "Modules/LowModule.h"
 
 //==============================================================================
@@ -33,7 +36,8 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    // cola de la reverb (decay máximo) más el delay: Ableton la usa al congelar y exportar
+    double getTailLengthSeconds() const override { return 12.0; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -71,7 +75,7 @@ public:
     void setMuteOf (int slot, bool m)    { setParamOf (slot, "mute", m ? 1.0f : 0.0f); }
 
     // Automático
-    enum AutoModule { kAutoClean = 1 << 0, kAutoEq = 1 << 1, kAutoDyn = 1 << 2, kAutoLow = 1 << 3, kAutoAll = 0xffff };
+    enum AutoModule { kAutoClean = 1 << 0, kAutoEq = 1 << 1, kAutoDyn = 1 << 2, kAutoLow = 1 << 3, kAutoColor = 1 << 4, kAutoStereo = 1 << 5, kAutoSpace = 1 << 6, kAutoAll = 0xffff };
     void startAnalyze();                                   // todas las instancias: medir y ajustar todo
     void balanceNow();                                     // balance con lo medido hasta ahora
     void runAuto (int modules, const juce::String& label, juce::uint32 group = 0);   // esta instancia
@@ -102,6 +106,9 @@ public:
     satelite::CleanModule clean;
     satelite::EqModule eq;
     satelite::DynModule dyn;
+    satelite::ColorModule color;
+    satelite::StereoModule stereo;
+    satelite::SpaceModule space;
     satelite::LowModule low;
 
     // Respuesta total de la cadena (para dibujar y estimar el espectro de salida)
