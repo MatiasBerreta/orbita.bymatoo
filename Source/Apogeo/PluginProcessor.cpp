@@ -102,7 +102,8 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
     driveGain = g;
 
     const float ceilDb = ceilingParam->load();
-    const float ceilOs = juce::Decibels::decibelsToGain (ceilDb - 0.2f);   // margen para el filtro de bajada
+    const float ceilOs = juce::Decibels::decibelsToGain (ceilDb - 0.1f);
+    const float ceilTp = juce::Decibels::decibelsToGain (ceilDb - 0.05f);
     const float clipT = juce::Decibels::decibelsToGain (ceilDb + clipThr->load());
     const bool doClip = on && clipOn->load() > 0.5f;
     const bool softClip = clipMode->load() < 0.5f;
@@ -128,6 +129,11 @@ void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int num
 
         gr = juce::jmax (gr, limiter.process (ul, ur, un, on));
         oversampler->processSamplesDown (block);
+
+        // etapa final de true peak (picos entre muestras que deja el filtro de bajada)
+        float* bl = buffer.getWritePointer (0) + start;
+        float* br = numCh > 1 ? buffer.getWritePointer (1) + start : bl;
+        gr = juce::jmax (gr, tpStage.process (bl, br, len, ceilTp, on));
     }
 
     // seguro final a nivel de muestra
@@ -280,11 +286,12 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     oversampler->initProcessing ((size_t) maxBlock);
     lookaheadBase = juce::jmax (1, (int) std::lround (0.0015 * sampleRate));
     limiter.prepare (sampleRate * 4.0, lookaheadBase * 4, maxBlock * 4);
+    tpStage.prepare (sampleRate, maxBlock);
     driveGain = juce::Decibels::decibelsToGain ((double) drive->load());
     grForUi.store (0.0f);
     grForTimer.store (0.0f);
 
-    const int lat = (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase;
+    const int lat = (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase + tpStage.getLatency();
     latencySamples.store (lat);
     setLatencySamples (lat);
 }

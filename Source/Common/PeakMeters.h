@@ -66,6 +66,8 @@ public:
 
     std::array<std::atomic<float>, 2> truePeak {}, samplePeak {};
 
+    const std::array<std::array<float, kTapsPerPhase>, kPhases>& coefficients() const { return coeffs; }
+
 private:
     void design()
     {

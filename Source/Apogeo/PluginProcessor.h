@@ -114,6 +114,7 @@ private:
     void autoLoudnessStep();
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
     orbita::LookaheadLimiter limiter;
+    orbita::TruePeakStage tpStage;
     int maxBlock = 512, lookaheadBase = 72;
     double driveGain = 1.0;
     std::atomic<float> *loudOn = nullptr, *drive = nullptr, *clipOn = nullptr, *clipMode = nullptr, *clipThr = nullptr,

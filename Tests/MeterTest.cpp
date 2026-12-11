@@ -226,6 +226,32 @@ int main()
         check ("clipper soft: 0.3 intacto", orbita::Clipper::soft (0.3f, 1.0f), 0.3, 1e-6);
         check ("clipper soft: 5.0 -> < umbral", orbita::Clipper::soft (5.0f, 1.0f) <= 1.0f ? 1.0 : 0.0, 1.0, 0.0);
     }
+
+    // ===== Etapa de true peak =====
+    {
+        std::printf ("\n=== Etapa de true peak ===\n");
+        const double sr = 48000.0;
+        orbita::TruePeakStage st;
+        st.prepare (sr, 512);
+        const int n = (int) (4.0 * sr);
+        std::vector<float> l ((size_t) n), r ((size_t) n);
+        unsigned seed = 7;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return (float) (seed >> 8) / 16777216.0f * 2.0f - 1.0f; };
+        for (int i = 0; i < n; ++i)
+        {
+            // agudos fuertes (muchos picos entre muestras) + seno de 11 kHz
+            l[(size_t) i] = 1.5f * rnd() + (float) std::sin (2.0 * pi * 11000.0 * i / sr);
+            r[(size_t) i] = 1.5f * rnd();
+        }
+        const float ceil = (float) dbToGain (-1.05);
+        for (int done = 0; done < n; done += 512)
+            st.process (l.data() + done, r.data() + done, std::min (512, n - done), ceil, true);
+        orbita::TruePeakMeter m;
+        const float* ch[2] { l.data(), r.data() };
+        m.process (ch, 2, n);
+        check ("true peak de salida <= -1.0 dBTP", m.truePeakDb() <= -1.0f ? 1.0 : 0.0, 1.0, 0.0);
+        std::printf ("       (medido %.2f dBTP, latencia %d)\n", m.truePeakDb(), st.getLatency());
+    }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;
 }
