@@ -74,7 +74,17 @@ inline void computeBalance (std::vector<BalanceEntry>& entries, const BalanceSet
             offs.push_back (m->activeLufs + m->trimDb + m->faderDb - targetRelLu (m->type));
         std::sort (offs.begin(), offs.end());
         const size_t n = offs.size();
-        const float anchor = n % 2 ? offs[n / 2] : 0.5f * (offs[n / 2 - 1] + offs[n / 2]);
+        float anchor = n % 2 ? offs[n / 2] : 0.5f * (offs[n / 2 - 1] + offs[n / 2]);
+
+        // si algún fader se pasaría del máximo, baja todo el conjunto (se conserva el balance relativo)
+        float excess = 0.0f;
+        for (auto* m : members)
+        {
+            const float post = m->activeLufs + m->trimDb + m->faderDb;
+            const float want = m->faderDb + s.strength * (anchor + targetRelLu (m->type) - post);
+            excess = std::max (excess, want - s.maxFaderDb);
+        }
+        if (s.strength > 0.0f) anchor -= excess / s.strength;
 
         for (auto* m : members)
         {

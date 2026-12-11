@@ -153,6 +153,54 @@ int main()
     }
 
     //==========================================================================
+    std::printf ("Limpieza: filtros y gate
+");
+    {
+        auto p = makeProc ("Filtro", 0xff888888);
+        setP (*p, "hpf_on", 1.0f); setP (*p, "hpf_freq", 200.0f); setP (*p, "hpf_slope", 1.0f);
+        auto toneDb = [&] (double hz)
+        {
+            juce::AudioBuffer<float> b (2, kBlock);
+            double ph = 0.0, peak = 0.0;
+            for (int k = 0; k < 60; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i) { ph += 2 * juce::MathConstants<double>::pi * hz / kSr; b.setSample (0, i, (float) (0.5 * std::sin (ph))); b.setSample (1, i, (float) (0.5 * std::sin (ph))); }
+                p->processBlock (b, midi);
+                if (k > 40) peak = juce::jmax (peak, (double) b.getMagnitude (0, 0, kBlock));
+            }
+            return 20.0 * std::log10 (peak / 0.5);
+        };
+        const double a50 = toneDb (50.0), a1k = toneDb (1000.0);
+        CHECK (a50 < -40.0, "HPF 200 Hz 24 dB/oct: 50 Hz a %.1f dB", a50);
+        CHECK (std::fabs (a1k) < 0.3, "HPF: 1 kHz intacto (%.2f dB)", a1k);
+        CHECK (std::fabs (20 * std::log10 (p->clean.magnitude (200.0)) + 3.0) < 0.3, "HPF: -3 dB en la frecuencia de corte");
+        setP (*p, "hpf_on", 0.0f);
+        setP (*p, "lpf_on", 1.0f); setP (*p, "lpf_freq", 2000.0f); setP (*p, "lpf_slope", 0.0f);
+        const double l8k = toneDb (8000.0), l200 = toneDb (200.0);
+        CHECK (l8k < -20.0 && std::fabs (l200) < 0.3, "LPF 2 kHz 12 dB/oct: 8 kHz a %.1f dB, 200 Hz a %.2f dB", l8k, l200);
+        setP (*p, "lpf_on", 0.0f);
+
+        // gate: ruido de fondo -60 dBFS entre golpes de -6 dBFS
+        setP (*p, "gate_on", 1.0f); setP (*p, "gate_thr", -40.0f); setP (*p, "gate_ratio", 20.0f); setP (*p, "gate_range", 40.0f);
+        juce::AudioBuffer<float> b (2, kBlock);
+        juce::Random rng (3);
+        double tailRms = 0.0; int tailN = 0;
+        for (int k = 0; k < 200; ++k)
+        {
+            const bool hit = (k % 50) < 5;
+            for (int i = 0; i < kBlock; ++i)
+            {
+                const float v = (hit ? 0.5f : 0.001f) * (rng.nextFloat() * 2 - 1);
+                b.setSample (0, i, v); b.setSample (1, i, v);
+            }
+            p->processBlock (b, midi);
+            if (! hit && (k % 50) > 20) { tailRms += b.getRMSLevel (0, 0, kBlock); ++tailN; }
+        }
+        const double tail = 20 * std::log10 (tailRms / tailN + 1e-12);
+        CHECK (tail < -85.0, "gate: el ruido entre golpes baja a %.1f dBFS", tail);
+    }
+
+    //==========================================================================
     std::printf ("Red: 5 instancias, Analizar, balance y deshacer\n");
     {
         std::vector<std::unique_ptr<SateliteProcessor>> procs;
@@ -225,6 +273,15 @@ int main()
         CHECK (relErr (3, -4.0f) < 0.6f, "lead a -4 LU del kick (error %.2f)", relErr (3, -4.0f));
         CHECK (relErr (4, -10.0f) < 0.6f, "pad a -10 LU del kick (error %.2f)", relErr (4, -10.0f));
 
+        // limpieza automática hecha por Analizar en cada instancia
+        CHECK (procs[0]->getParam ("hpf_on") > 0.5f && procs[0]->getParam ("hpf_freq") < 30.0f, "kick: solo subsonico (%.0f Hz)", procs[0]->getParam ("hpf_freq"));
+        CHECK (procs[2]->getParam ("hpf_on") > 0.5f && procs[2]->getParam ("hpf_freq") >= 199.0f && procs[2]->getParam ("hpf_freq") <= 451.0f,
+               "hat: high-pass automatico en %.0f Hz", procs[2]->getParam ("hpf_freq"));
+        CHECK (procs[4]->getParam ("lpf_on") > 0.5f, "pad sin agudos: low-pass automatico en %.0f Hz", procs[4]->getParam ("lpf_freq"));
+        CHECK (procs[3]->getParam ("lpf_on") < 0.5f, "lead: sin low-pass");
+        CHECK (procs[2]->getParam ("gate_on") > 0.5f, "hat con pausas: gate prendido (umbral %.1f dB)", procs[2]->getParam ("gate_thr"));
+        CHECK (procs[4]->getParam ("gate_on") < 0.5f, "pad: sin gate");
+
         const auto labels = procs[0]->network->historyLabels();
         CHECK (labels.size() >= 2, "historial con %d cambios", (int) labels.size());
 
@@ -235,6 +292,14 @@ int main()
         const float leadAfter = procs[3]->getParam ("fader");
         CHECK (std::fabs (leadAfter - leadBefore) > 0.05f, "deshacer revierte el balance (lead %.1f -> %.1f)", leadBefore, leadAfter);
 
+        // deshacer otra vez: vuelve atrás TODO el Analizar (todas las instancias)
+        procs[1]->undoLast();
+        for (auto& p : procs) p->tick();
+        bool allBack = true;
+        for (auto& p : procs)
+            if (std::fabs (p->getParam ("trim")) > 0.05f || std::fabs (p->getParam ("fader")) > 0.05f || p->getParam ("hpf_on") > 0.5f) allBack = false;
+        CHECK (allBack, "deshacer Analizar: trims, faders y filtros vuelven en las 5 instancias");
+
         // capturas
         std::unique_ptr<juce::AudioProcessorEditor> ed (procs[0]->createEditor());
         for (int k = 0; k < 40; ++k, t += kBlock)
@@ -242,7 +307,17 @@ int main()
         for (auto& p : procs) p->tick();
         pump (300);
         snap (*ed, "satelite_red.png");
-        if (auto* se = dynamic_cast<SateliteEditor*> (ed.get())) { se->showTab (1); pump (200); snap (*ed, "satelite_entrada.png"); }
+        if (auto* se = dynamic_cast<SateliteEditor*> (ed.get()))
+        {
+            for (int tab = 1; tab < se->getNumTabs(); ++tab)
+            {
+                se->showTab (tab); pump (200);
+                snap (*ed, "satelite_tab" + juce::String (tab) + ".png");
+            }
+        }
+        std::unique_ptr<juce::AudioProcessorEditor> edHat (procs[2]->createEditor());
+        if (auto* se = dynamic_cast<SateliteEditor*> (edHat.get())) { se->showTab (2); pump (200); snap (*edHat, "satelite_hat_limpieza.png"); }
+        edHat.reset();
         ed.reset();
 
         // borrar una instancia libera su lugar

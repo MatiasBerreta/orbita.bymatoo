@@ -7,6 +7,8 @@
 #include "Core/PeakMeters.h"
 #include "Network.h"
 #include "Balance.h"
+#include "Modules/ModuleBase.h"
+#include "Modules/CleanModule.h"
 
 //==============================================================================
 class SateliteProcessor : public juce::AudioProcessor, private juce::Timer
@@ -56,18 +58,22 @@ public:
     void setGroup (int v) { apvts.state.setProperty ("group", v, nullptr); }
     juce::Colour getTrackColour() const { return juce::Colour ((juce::uint32) (juce::int64) apvts.state.getProperty ("colour", (juce::int64) 0xff3ee6cf)); }
 
-    // Parámetros en dB, desde el hilo de mensajes (notifica al host: Ableton lo ve y lo graba)
+    // Parámetros (hilo de mensajes; notifica al host: Ableton lo ve, lo graba y lo deshace)
     float getParam (const juce::String& id) const { return apvts.getRawParameterValue (id)->load(); }
     void setParam (const juce::String& id, float value);
 
     // Control de cualquier instancia de la Red (la propia o una remota)
-    void setFaderOf (int slot, float db);
-    void setMuteOf (int slot, bool m);
+    void setParamOf (int slot, const juce::String& id, float value);
+    void setFaderOf (int slot, float db) { setParamOf (slot, "fader", db); }
+    void setMuteOf (int slot, bool m)    { setParamOf (slot, "mute", m ? 1.0f : 0.0f); }
 
-    // Análisis y balance
-    void startAnalyze();                 // analiza todas las instancias y balancea
-    void balanceNow();                   // balance con lo medido hasta ahora
+    // Automático
+    enum AutoModule { kAutoClean = 1 << 0, kAutoAll = 0xffff };
+    void startAnalyze();                                   // todas las instancias: medir y ajustar todo
+    void balanceNow();                                     // balance con lo medido hasta ahora
+    void runAuto (int modules, const juce::String& label, juce::uint32 group = 0);   // esta instancia
     juce::String undoLast() { return network->undo(); }
+    satelite::AutoContext makeAutoContext() const;
 
     enum AnalyzeState { kIdle = 0, kMeasuring, kDone };
     std::atomic<int> analyzeState { kIdle };
@@ -82,6 +88,16 @@ public:
     std::array<std::atomic<float>, 2> outMeterDb { { -100.0f, -100.0f } };   // con caída de 20 dB/s
     std::array<std::atomic<float>, 2> outPeakHoldDb { { -100.0f, -100.0f } };
     std::atomic<float> outClip { 0.0f };
+    satelite::dsp::Analyzer analyzer;               // espectro de entrada (después del trim)
+    double getSampleRateSafe() const { return sr; }
+    std::atomic<double> hostBpm { 0.0 }, hostPpq { 0.0 };
+    std::atomic<bool> hostPlaying { false };
+
+    // Módulos
+    satelite::CleanModule clean;
+
+    // Respuesta total de la cadena (para dibujar y estimar el espectro de salida)
+    double chainMagnitude (double hz) const { return clean.magnitude (hz); }
 
     void tick();   // trabajo del hilo de mensajes (lo llama el timer; público para los tests)
 
@@ -92,19 +108,20 @@ private:
     void applyCommands();
     void resetMeasurement();
     void coordinateAnalyze();
+    void applyChanges (const satelite::Changes& changes);
     std::vector<satelite::BalanceEntry> collectEntries();
-    void applyBalance (std::vector<satelite::BalanceEntry>& entries, const juce::String& label, bool withGainStaging);
+    void applyBalance (std::vector<satelite::BalanceEntry>& entries, const juce::String& label, bool withGainStaging, juce::uint32 group);
 
     int slotIndex = -1;
-    std::atomic<float> *trim = nullptr, *trimAuto = nullptr, *pol = nullptr, *fader = nullptr, *mute = nullptr,
-                       *strength = nullptr;
+    satelite::PRef trim, trimAuto, pol, fader, mute, strength;
 
-    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> gain;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> inGain, outGain;
     double sr = 48000.0, activeHold = 0.0;
     std::atomic<bool> resetRequested { false };
     juce::uint32 seenAnalyzeSerial = 0;
     bool lastTrimAuto = false;
     double holdTimerMs[2] {};
+    int publishCounter = 0;
 
     juce::SpinLock trackLock;
     juce::String pendingTrackName;

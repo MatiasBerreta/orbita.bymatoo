@@ -20,12 +20,13 @@ SateliteProcessor::SateliteProcessor()
                           .withInput ("Sidechain", juce::AudioChannelSet::stereo(), false)),
       apvts (*this, nullptr, "SATELITE", createLayout())
 {
-    trim = apvts.getRawParameterValue ("trim");
-    trimAuto = apvts.getRawParameterValue ("trim_auto");
-    pol = apvts.getRawParameterValue ("pol");
-    fader = apvts.getRawParameterValue ("fader");
-    mute = apvts.getRawParameterValue ("mute");
-    strength = apvts.getRawParameterValue ("bal_strength");
+    trim.attach (apvts, "trim");
+    trimAuto.attach (apvts, "trim_auto");
+    pol.attach (apvts, "pol");
+    fader.attach (apvts, "fader");
+    mute.attach (apvts, "mute");
+    strength.attach (apvts, "bal_strength");
+    clean.attach (apvts);
 
     apvts.state.setProperty ("name", "SATELITE", nullptr);
     slotIndex = network->claim();
@@ -66,6 +67,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SateliteProcessor::createLay
                                                   NormalisableRange<float> (0.0f, 100.0f, 1.0f), 70.0f,
                                                   AudioParameterFloatAttributes().withLabel ("%").withStringFromValueFunction (
                                                       [] (float v, int) { return String (juce::roundToInt (v)) + " %"; })));
+    CleanModule::addParams (l);
     return l;
 }
 
@@ -83,17 +85,35 @@ bool SateliteProcessor::isBusesLayoutSupported (const BusesLayout& layouts) cons
     return true;
 }
 
-void SateliteProcessor::prepareToPlay (double sampleRate, int)
+void SateliteProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     sr = sampleRate;
     inLoudness.prepare (sr);
     outLoudness.prepare (sr);
-    gain.reset (sr, 0.02);
-    const float g = faderToGain (fader->load()) * juce::Decibels::decibelsToGain (trim->load()) * (pol->load() > 0.5f ? -1.0f : 1.0f)
-                    * (mute->load() > 0.5f ? 0.0f : 1.0f);
-    gain.setCurrentAndTargetValue (g);
+    analyzer.prepare (sr);
+    clean.prepare (sr, samplesPerBlock);
+    inGain.reset (sr, 0.02);
+    outGain.reset (sr, 0.02);
+    inGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (trim()) * (pol.on() ? -1.0f : 1.0f));
+    outGain.setCurrentAndTargetValue (faderToGain (fader()) * (mute.on() ? 0.0f : 1.0f));
     holdTimerMs[0] = holdTimerMs[1] = 0.0;
     setLatencySamples (0);
+}
+
+static void applyRamp (juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>& g, float* const* x, int numCh, int n)
+{
+    if (g.isSmoothing())
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const float v = g.getNextValue();
+            for (int ch = 0; ch < numCh; ++ch) x[ch][i] *= v;
+        }
+    }
+    else if (g.getTargetValue() != 1.0f)
+    {
+        for (int ch = 0; ch < numCh; ++ch) juce::FloatVectorOperations::multiply (x[ch], g.getTargetValue(), n);
+    }
 }
 
 void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -106,6 +126,15 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         buffer.clear (ch, 0, n);
     if (numCh == 0 || n == 0)
         return;
+    float* const* x = main.getArrayOfWritePointers();
+
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+        {
+            if (auto bpm = pos->getBpm()) hostBpm.store (*bpm);
+            hostPlaying.store (pos->getIsPlaying());
+            if (auto ppq = pos->getPpqPosition()) hostPpq.store (*ppq);
+        }
 
     if (resetRequested.exchange (false))
     {
@@ -115,7 +144,7 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         activeHold = 0.0;
     }
 
-    // ---- medición de entrada
+    // ---- medición de entrada (antes del trim)
     inLoudness.process (main.getArrayOfReadPointers(), numCh, n);
     float pk = inPeakMax.load();
     double sumSq = 0.0;
@@ -135,23 +164,17 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         activeSeconds.store (activeSeconds.load() + (float) (n / sr));
     }
 
-    // ---- trim + polaridad + fader + mute en una sola rampa (pasa por cero sin clicks)
-    const float target = faderToGain (fader->load()) * juce::Decibels::decibelsToGain (trim->load())
-                         * (pol->load() > 0.5f ? -1.0f : 1.0f) * (mute->load() > 0.5f ? 0.0f : 1.0f);
-    gain.setTargetValue (target);
-    if (gain.isSmoothing())
-    {
-        for (int i = 0; i < n; ++i)
-        {
-            const float g = gain.getNextValue();
-            for (int ch = 0; ch < numCh; ++ch)
-                main.getWritePointer (ch)[i] *= g;
-        }
-    }
-    else
-    {
-        main.applyGain (0, n, gain.getTargetValue());
-    }
+    // ---- 1 ENTRADA: trim + polaridad (rampa que pasa por cero sin clicks)
+    inGain.setTargetValue (juce::Decibels::decibelsToGain (trim()) * (pol.on() ? -1.0f : 1.0f));
+    applyRamp (inGain, x, numCh, n);
+    analyzer.push (main.getArrayOfReadPointers(), numCh, n);
+
+    // ---- 2 LIMPIEZA
+    clean.process (x, numCh, n);
+
+    // ---- FADER + mute
+    outGain.setTargetValue (faderToGain (fader()) * (mute.on() ? 0.0f : 1.0f));
+    applyRamp (outGain, x, numCh, n);
 
     // ---- medición de salida
     outLoudness.process (main.getArrayOfReadPointers(), numCh, n);
@@ -159,13 +182,13 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     for (int ch = 0; ch < 2; ++ch)
     {
         const float mag = main.getMagnitude (juce::jmin (ch, numCh - 1), 0, n);
-        const float db = satk::gainToDb (mag);
+        const float d = satk::gainToDb (mag);
         const float decayed = outMeterDb[(size_t) ch].load() - (float) (20.0 * n / sr);
-        outMeterDb[(size_t) ch].store (juce::jmax (db, decayed, -100.0f));
+        outMeterDb[(size_t) ch].store (juce::jmax (d, decayed, -100.0f));
         holdTimerMs[ch] += blockMs;
-        if (db >= outPeakHoldDb[(size_t) ch].load() || holdTimerMs[ch] > 1500.0)
+        if (d >= outPeakHoldDb[(size_t) ch].load() || holdTimerMs[ch] > 1500.0)
         {
-            outPeakHoldDb[(size_t) ch].store (db);
+            outPeakHoldDb[(size_t) ch].store (d);
             holdTimerMs[ch] = 0.0;
         }
         if (mag > 1.0f) outClip.store (1.0f);
@@ -180,13 +203,13 @@ juce::String SateliteProcessor::getInstanceName() const { return apvts.state.get
 
 void SateliteProcessor::setInstanceName (const juce::String& n, bool userEdited)
 {
-    const auto clean = n.trim().substring (0, 40);
-    if (clean.isEmpty()) return;
-    apvts.state.setProperty ("name", clean, nullptr);
+    const auto cleanName = n.trim().substring (0, 40);
+    if (cleanName.isEmpty()) return;
+    apvts.state.setProperty ("name", cleanName, nullptr);
     if (userEdited) apvts.state.setProperty ("nameSet", true, nullptr);
     if (! (bool) apvts.state.getProperty ("typeSet", false))
     {
-        const int t = guessType (clean, getType());
+        const int t = guessType (cleanName, getType());
         apvts.state.setProperty ("type", t, nullptr);
         if (t == kMixBus) apvts.state.setProperty ("level", (int) kBus, nullptr);
         apvts.state.setProperty ("group", defaultGroupFor (t), nullptr);
@@ -213,17 +236,15 @@ void SateliteProcessor::setParam (const juce::String& id, float value)
     }
 }
 
-void SateliteProcessor::setFaderOf (int s, float db)
+void SateliteProcessor::setParamOf (int s, const juce::String& id, float value)
 {
-    db = juce::jlimit (kFaderMin, kFaderMax, db);
-    if (s == slotIndex) setParam ("fader", db);
-    else if (s >= 0) network->slot (s).cmdFaderDb.store (db);
+    if (s == slotIndex) setParam (id, value);
+    else if (s >= 0) network->send (s, id, value);
 }
 
-void SateliteProcessor::setMuteOf (int s, bool m)
+void SateliteProcessor::applyChanges (const Changes& changes)
 {
-    if (s == slotIndex) setParam ("mute", m ? 1.0f : 0.0f);
-    else if (s >= 0) network->slot (s).cmdMute.store (m ? 1 : 0);
+    for (auto& c : changes) setParam (c.first, c.second);
 }
 
 //==============================================================================
@@ -232,18 +253,16 @@ void SateliteProcessor::resetMeasurement()
     activeSeconds.store (0.0f);
     inPeakMax.store (0.0f);
     resetRequested.store (true);
+    analyzer.reset();
+    clean.gate.resetHistogram();
 }
 
 void SateliteProcessor::applyCommands()
 {
     if (slotIndex < 0) return;
-    auto& s = network->slot (slotIndex);
-    const float t = s.cmdTrimDb.exchange (kNoCmd);
-    if (t > kNoCmd + 1.0f) setParam ("trim", juce::jlimit (-24.0f, 24.0f, t));
-    const float f = s.cmdFaderDb.exchange (kNoCmd);
-    if (f > kNoCmd + 1.0f) setParam ("fader", juce::jlimit (kFaderMin, kFaderMax, f));
-    const int m = s.cmdMute.exchange (-1);
-    if (m >= 0) setParam ("mute", (float) m);
+    for (auto& c : network->takeCommands (slotIndex))
+        if (apvts.getParameter (c.first) != nullptr)
+            setParam (c.first, c.second);
 }
 
 void SateliteProcessor::publish()
@@ -260,9 +279,53 @@ void SateliteProcessor::publish()
     s.peakInDb = satk::gainToDb (inPeakMax.load());
     s.meterDb = juce::jmax (outMeterDb[0].load(), outMeterDb[1].load());
     s.activeSeconds = activeSeconds.load();
-    s.faderDb = fader->load();
-    s.trimDb = trim->load();
-    s.muted = mute->load() > 0.5f;
+    s.faderDb = fader();
+    s.trimDb = trim();
+    s.muted = mute.on();
+
+    // espectro de salida estimado: entrada (después del trim) + respuesta de la cadena + fader
+    if (++publishCounter % 4 == 0 && analyzer.numFrames() > 0)
+    {
+        analyzer.fillBands (s.spectrum);
+        const float fd = mute.on() ? -100.0f : fader();
+        for (int k = 0; k < kBands; ++k)
+        {
+            const double m = chainMagnitude (bandCentreHz (k));
+            s.spectrum[(size_t) k].store (s.spectrum[(size_t) k].load() + (float) (20.0 * std::log10 (juce::jmax (1.0e-6, m))) + fd);
+        }
+    }
+}
+
+AutoContext SateliteProcessor::makeAutoContext() const
+{
+    AutoContext c;
+    c.type = getType(); c.level = getLevel(); c.group = getGroup();
+    c.sampleRate = sr;
+    c.analyzer = &analyzer;
+    c.activeLufs = inLoudness.integrated.load();
+    c.peakDb = satk::gainToDb (inPeakMax.load());
+    c.noiseP10 = clean.gate.percentileDb (0.10);
+    c.levelP90 = clean.gate.percentileDb (0.90);
+    c.state = const_cast<juce::AudioProcessorValueTreeState*> (&apvts);
+    c.bpm = hostBpm.load();
+    return c;
+}
+
+void SateliteProcessor::runAuto (int modules, const juce::String& label, juce::uint32 group)
+{
+    const auto ctx = makeAutoContext();
+    Changes all;
+    if (modules & kAutoClean)
+        for (auto& c : CleanModule::autoSettings (ctx)) all.push_back (c);
+
+    if (all.empty()) return;
+    Snapshot snap { label, group, {} };
+    Snapshot::Entry e { slotIndex, slotIndex >= 0 ? network->slot (slotIndex).serial.load() : 0u, {} };
+    for (auto& c : all) e.values.push_back ({ c.first, getParam (c.first) });
+    snap.entries.push_back (std::move (e));
+    if (slotIndex >= 0) network->pushSnapshot (std::move (snap));
+    applyChanges (all);
+    lastMessage = label;
 }
 
 void SateliteProcessor::tick()
@@ -286,6 +349,7 @@ void SateliteProcessor::tick()
         }
     }
 
+    analyzer.update();
     applyCommands();
 
     // análisis global pedido por alguna instancia
@@ -299,25 +363,20 @@ void SateliteProcessor::tick()
     }
 
     // gain staging automático de esta instancia sola
-    const bool ta = trimAuto->load() > 0.5f;
+    const bool ta = trimAuto.on();
     if (ta && ! lastTrimAuto) { resetMeasurement(); trimAutoState = 1; }
     if (! ta) trimAutoState = 0;
     lastTrimAuto = ta;
-    if (trimAutoState == 1 && analyzeState != kMeasuring && activeSeconds.load() >= 6.0f && slotIndex >= 0)
+    if (trimAutoState == 1 && analyzeState != kMeasuring && activeSeconds.load() >= 6.0f)
     {
-        publish();
-        auto entries = collectEntries();
-        entries.erase (std::remove_if (entries.begin(), entries.end(), [this] (auto& e) { return e.id != slotIndex; }), entries.end());
-        if (! entries.empty())
-        {
-            const float t0 = entries[0].trimDb;
-            const float t1 = gainStagingTrim (entries[0].activeLufs, network->slot (slotIndex).peakInDb.load());
-            Snapshot snap { "Gain staging: " + getInstanceName(), { { slotIndex, network->slot (slotIndex).serial.load(), fader->load(), t0 } } };
-            network->pushSnapshot (std::move (snap));
-            setParam ("trim", t1);
-            setParam ("fader", juce::jlimit (kFaderMin, kFaderMax, fader->load() - (t1 - t0)));   // el nivel de salida no cambia
-            lastMessage = "Gain staging listo: trim " + juce::String (t1, 1) + " dB";
-        }
+        const float t0 = trim(), f0 = fader();
+        const float t1 = gainStagingTrim (inLoudness.integrated.load(), satk::gainToDb (inPeakMax.load()));
+        if (slotIndex >= 0)
+            network->pushSnapshot ({ "Gain staging: " + getInstanceName(), 0,
+                                     { { slotIndex, network->slot (slotIndex).serial.load(), { { "trim", t0 }, { "fader", f0 } } } } });
+        setParam ("trim", t1);
+        setParam ("fader", juce::jlimit (kFaderMin, kFaderMax, f0 - (t1 - t0)));   // el nivel de salida no cambia
+        lastMessage = "Gain staging listo: trim " + juce::String (t1, 1) + " dB";
         trimAutoState = 2;
     }
 
@@ -325,10 +384,16 @@ void SateliteProcessor::tick()
     {
         analyzeProgress = juce::jmin (1.0f, activeSeconds.load() / kAnalyzeSeconds);
         if (network->analyzeCoordinator.load() == slotIndex && slotIndex >= 0)
+        {
             coordinateAnalyze();
+        }
         else if (network->analyzeDoneSerial.load() == seenAnalyzeSerial
                  || nowMs() - network->analyzeStartMs.load() > kAnalyzeTimeoutMs + 5000.0)
+        {
             analyzeState = kDone;
+            runAuto (kAutoAll, "Analizar: " + getInstanceName(), seenAnalyzeSerial);
+            lastMessage = "Analisis listo";
+        }
     }
 
     publish();
@@ -363,21 +428,24 @@ void SateliteProcessor::coordinateAnalyze()
     if (! ((ready && elapsed > 2000.0) || elapsed > kAnalyzeTimeoutMs))
         return;
 
+    publish();
     auto entries = collectEntries();
-    applyBalance (entries, "Analizar: gain staging + balance", true);
+    applyBalance (entries, "Analizar: gain staging + balance", true, seenAnalyzeSerial);
     network->analyzeCoordinator = -1;
     network->analyzeDoneSerial = seenAnalyzeSerial;
     analyzeState = kDone;
+    runAuto (kAutoAll, "Analizar: " + getInstanceName(), seenAnalyzeSerial);
+    lastMessage = "Analisis listo: gain staging, balance y limpieza en todas las instancias";
 }
 
-void SateliteProcessor::applyBalance (std::vector<BalanceEntry>& entries, const juce::String& label, bool withGainStaging)
+void SateliteProcessor::applyBalance (std::vector<BalanceEntry>& entries, const juce::String& label, bool withGainStaging, juce::uint32 group)
 {
-    Snapshot snap { label, {} };
+    Snapshot snap { label, group, {} };
     std::vector<float> newTrims;
     int changed = 0;
     for (auto& e : entries)
     {
-        snap.entries.push_back ({ e.id, network->slot (e.id).serial.load(), e.faderDb, e.trimDb });
+        snap.entries.push_back ({ e.id, network->slot (e.id).serial.load(), { { "trim", e.trimDb }, { "fader", e.faderDb } } });
         float t = e.trimDb;
         if (withGainStaging && e.activeLufs > -70.0f)
         {
@@ -389,7 +457,7 @@ void SateliteProcessor::applyBalance (std::vector<BalanceEntry>& entries, const 
     }
 
     BalanceSettings bs;
-    bs.strength = strength->load() / 100.0f;
+    bs.strength = strength() / 100.0f;
     computeBalance (entries, bs);
 
     for (size_t k = 0; k < entries.size(); ++k)
@@ -397,8 +465,8 @@ void SateliteProcessor::applyBalance (std::vector<BalanceEntry>& entries, const 
         auto& e = entries[k];
         auto& s = network->slot (e.id);
         const float newFader = juce::jlimit (kFaderMin, kFaderMax, e.newFaderDb);
-        if (withGainStaging && std::fabs (newTrims[k] - s.trimDb.load()) > 0.05f) s.cmdTrimDb.store (newTrims[k]);
-        if (std::fabs (newFader - s.faderDb.load()) > 0.05f) { s.cmdFaderDb.store (newFader); ++changed; }
+        if (withGainStaging && std::fabs (newTrims[k] - s.trimDb.load()) > 0.05f) network->send (e.id, "trim", newTrims[k]);
+        if (std::fabs (newFader - s.faderDb.load()) > 0.05f) { network->send (e.id, "fader", newFader); ++changed; }
     }
     network->pushSnapshot (std::move (snap));
     lastMessage = label + ": " + juce::String (changed) + " faders ajustados";
@@ -407,7 +475,11 @@ void SateliteProcessor::applyBalance (std::vector<BalanceEntry>& entries, const 
 
 void SateliteProcessor::startAnalyze()
 {
-    if (slotIndex < 0) return;
+    if (slotIndex < 0)
+    {
+        runAuto (kAutoAll, "Auto: " + getInstanceName());
+        return;
+    }
     network->analyzeCoordinator = slotIndex;
     network->analyzeStartMs = nowMs();
     network->analyzeSerial.fetch_add (1);
@@ -419,7 +491,7 @@ void SateliteProcessor::balanceNow()
     if (slotIndex < 0) return;
     publish();
     auto entries = collectEntries();
-    applyBalance (entries, "Balance automatico", false);
+    applyBalance (entries, "Balance automatico", false, 0);
 }
 
 //==============================================================================
