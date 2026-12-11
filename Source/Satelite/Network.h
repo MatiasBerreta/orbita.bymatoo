@@ -52,6 +52,10 @@ struct Slot
 
     std::array<std::atomic<float>, 12> chroma {};   // perfil de notas (para la tonalidad)
 
+    // valores de todos los parámetros (para COPILOTO; los publica la dueña ~1 vez por segundo)
+    std::mutex paramsMutex;
+    std::vector<std::pair<juce::String, float>> params;
+
     juce::String name;   // hilo de mensajes
 };
 
@@ -98,6 +102,7 @@ public:
                 s.activeLufs = -100.0f; s.shortTermOut = -100.0f; s.peakInDb = -100.0f; s.meterDb = -100.0f;
                 s.activeSeconds = 0.0f; s.faderDb = 0.0f; s.trimDb = 0.0f; s.muted = false;
                 { std::lock_guard<std::mutex> cl (s.cmdMutex); s.cmds.clear(); s.numCmds = 0; }
+                { std::lock_guard<std::mutex> pl (s.paramsMutex); s.params.clear(); }
                 for (auto& b : s.spectrum) b.store (-100.0f);
                 for (auto& b : s.liveSpectrum) b.store (-100.0f);
                 for (auto& c : s.chroma) c.store (0.0f);

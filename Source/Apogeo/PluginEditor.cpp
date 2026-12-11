@@ -321,7 +321,7 @@ void LoudnessHistory::paint (juce::Graphics& g)
     g.setColour (Colours::accent2);
     g.fillPath (dash);
     g.setFont (font (10.0f, true, 0.06f));
-    g.drawText ("OBJETIVO " + juce::String (target, 0) + " LUFS", juce::Rectangle<float> (x0 + 6.0f, ty - 15.0f, 200.0f, 12.0f), juce::Justification::left);
+    g.drawText ("OBJETIVO " + juce::String (target, 1) + " LUFS", juce::Rectangle<float> (x0 + 6.0f, ty - 15.0f, 200.0f, 12.0f), juce::Justification::left);
 
     g.setColour (Colours::accent);
     g.drawText ("CORTO PLAZO", juce::Rectangle<float> (w - 200.0f, 0.0f, 200.0f, 12.0f), juce::Justification::right);
@@ -426,6 +426,11 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     }
     showModule (currentModule);
 
+    copilotoButton.setClickingTogglesState (true);
+    copilotoButton.setTooltip (utf ("Chat con Claude: ped\xc3\xad cambios en castellano y COPILOTO ajusta los par\xc3\xa1metros (con deshacer)"));
+    copilotoButton.onClick = [this] { showCopiloto (copilotoButton.getToggleState()); };
+    addAndMakeVisible (copilotoButton);
+
     setSize (1200, 860);
     startTimerHz (30);
 }
@@ -443,6 +448,9 @@ void ApogeoEditor::resized()
     resetButton.setBounds (1114, 18, 70, 28);
     undoButton.setBounds (600, 18, 84, 28);
     redoButton.setBounds (688, 18, 80, 28);
+    copilotoButton.setBounds (430, 18, 150, 28);
+    if (chat != nullptr)
+        chat->setBounds (kSpecPanel.getX(), kSpecPanel.getY(), kGonioPanel.getRight() - kSpecPanel.getX(), kHistPanel.getBottom() - kSpecPanel.getY());
     for (int i = 0; i < kNumModules; ++i)
     {
         moduleTabs[(size_t) i].setBounds (kInputPanel.getX() + 14 + i * (1140 / kNumModules), kInputPanel.getY() + 8, 1140 / kNumModules - 8, 24);
@@ -726,7 +734,7 @@ void ApogeoEditor::paintReadouts (juce::Graphics& g, juce::Rectangle<float> area
     else if (mom > -70.0f && corr < 0.3f)
         warns.push_back ({ utf ("Est\xc3\xa9reo muy abierto: revis\xc3\xa1 el mono"), Colours::warn });
     if (dc > 0.002f)
-        warns.push_back ({ "DC offset (" + juce::String (orbita::gainToDb (dc), 0) + " dBFS)", Colours::warn });
+        warns.push_back ({ "DC offset (" + juce::String (juce::roundToInt (orbita::gainToDb (dc))) + " dBFS)", Colours::warn });
     if (valid && delta < -3.0f)
         warns.push_back ({ "Por debajo del objetivo (" + fmt (delta) + " LU)", Colours::warn });
     else if (valid && delta > 1.0f)
@@ -761,4 +769,29 @@ void ApogeoEditor::showModule (int index)
         moduleViews[(size_t) i]->setVisible (i == currentModule);
         moduleTabs[(size_t) i].setToggleState (i == currentModule, juce::dontSendNotification);
     }
+}
+
+void ApogeoEditor::showCopiloto (bool open)
+{
+    if (open && chat == nullptr)
+    {
+        using namespace orbita::ui;
+        const orbita::copiloto::Palette pal { Colours::bg, Colours::panel, Colours::panelHi, Colours::stroke, Colours::text,
+                                              Colours::textDim, Colours::accent, Colours::warn, Colours::danger };
+        juce::StringArray examples;
+        examples.add (utf ("m\xc3\xa1s fuerte para club sin perder el kick"));
+        examples.add (utf ("que suene m\xc3\xa1s abierto arriba, sin que lastime"));
+        examples.add (utf ("los graves est\xc3\xa1n embarrados, limpialos"));
+        examples.add (utf ("dejalo listo para Spotify"));
+        examples.add (utf ("\xc2\xbfpor qu\xc3\xa9 el PLR me da tan bajo?"));
+        chat = std::make_unique<orbita::copiloto::ChatView> (proc.getCopiloto(), pal, examples);
+        addChildComponent (*chat);
+        resized();
+    }
+    if (chat != nullptr) chat->setVisible (open);
+    spectrum.setVisible (! open);
+    gonio.setVisible (! open);
+    history.setVisible (! open);
+    copilotoButton.setToggleState (open, juce::dontSendNotification);
+    repaint();
 }

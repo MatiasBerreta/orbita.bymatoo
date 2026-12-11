@@ -17,6 +17,9 @@
 #include "Modules/MixModule.h"
 #include "Assistant.h"
 #include "Modules/LowModule.h"
+#include "../Common/Copiloto/Copiloto.h"
+#include "../Common/Copiloto/ApvtsCatalog.h"
+#include <map>
 
 //==============================================================================
 class SateliteProcessor : public juce::AudioProcessor, private juce::Timer
@@ -131,6 +134,13 @@ public:
 
     void tick();   // trabajo del hilo de mensajes (lo llama el timer; público para los tests)
 
+    // COPILOTO (Etapa 3, opcional): chat con Claude que ve toda la Red y decide parámetros de cualquier
+    // instancia. Se crea recién cuando se abre la pestaña; sin API key no hace nada.
+    orbita::copiloto::Engine& getCopiloto();
+    juce::String copilotoContext() const;
+    std::vector<orbita::copiloto::ParamInfo> copilotoCatalog();
+    static bool copilotoAllows (const juce::String& id);
+
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void timerCallback() override { tick(); }
@@ -159,6 +169,12 @@ private:
     juce::String pendingTrackName;
     juce::uint32 pendingTrackColour = 0;
     bool trackDirty = false;
+
+    std::map<juce::String, std::pair<int, juce::uint32>> copilotoTargets;   // instancia -> (lugar, serie)
+    juce::String slotLabel (int slot) const;
+    void publishParams();
+    int paramPublishCounter = 0;
+    std::unique_ptr<orbita::copiloto::Engine> copiloto;   // último: se destruye primero
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SateliteProcessor)
 };

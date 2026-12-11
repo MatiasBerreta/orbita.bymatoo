@@ -1193,6 +1193,7 @@ void ApogeoProcessor::applyMaster()
 ApogeoProcessor::~ApogeoProcessor()
 {
     stopTimer();
+    copiloto.reset();   // corta el pedido en curso a la API
     alive->store (false);
     loader.removeAllJobs (true, 10000);
 }
@@ -1594,4 +1595,116 @@ void ApogeoProcessor::resetDsp()
     if (oversampler != nullptr) oversampler->reset();
     if (satOs != nullptr) satOs->reset();
     linearFir.reset();
+}
+
+//==============================================================================
+// COPILOTO (Etapa 3)
+//==============================================================================
+namespace
+{
+juce::String db1 (float v) { return v < -70.0f ? juce::String::fromUTF8 ("sin se\xc3\xb1" "al") : juce::String (v, 1); }
+}
+
+orbita::copiloto::Engine& ApogeoProcessor::getCopiloto()
+{
+    if (copiloto == nullptr)
+    {
+        orbita::copiloto::Host h;
+        h.role = juce::String::fromUTF8 (
+            "Est\xc3\xa1s dentro de APOGEO, el plugin de mastering (Etapa 1). Va en una sola pista de Ableton con la mezcla ya exportada. "
+            "Cadena: ENTRADA (ganancia, continua, subs\xc3\xb3nico) -> EQ de 6 bandas con supresor de resonancias -> DIN\xc3\x81MICA "
+            "(multibanda, glue, transientes, de-esser) -> SATURACI\xc3\x93N (cinta, v\xc3\xa1lvula o transistor por banda) -> EST\xc3\x89REO "
+            "(ancho por banda, graves en mono, correcci\xc3\xb3n de correlaci\xc3\xb3n) -> LOUDNESS (limitador con techo de true peak y loudness autom\xc3\xa1tico) "
+            "-> SALIDA (dither). El orden de la cadena tambi\xc3\xa9n es un par\xc3\xa1metro. "
+            "Busc\xc3\xa1 un master competitivo y limpio sin cambiar la mezcla: en mastering los movimientos son chicos "
+            "(EQ de \xc2\xb1" "0,5 a 2 dB, pocas dB de reducci\xc3\xb3n). Si el pedido es de mezcla (por ejemplo, subir solo la voz), "
+            "explic\xc3\xa1 que en un master se puede acercar con EQ o din\xc3\xa1mica, pero que lo ideal es hacerlo en SATELITE.");
+        h.context = [this] { return copilotoContext(); };
+        h.catalog = [this] { return copilotoCatalog(); };
+        h.apply = [this] (const std::vector<orbita::copiloto::Applied>& changes, const juce::String& label)
+        {
+            undoManager.beginNewTransaction (label);
+            const bool ok = copilotoHistory.apply (apvts, changes);
+            undoManager.beginNewTransaction();
+            return ok;
+        };
+        h.undo = [this] { return copilotoHistory.undo (apvts); };
+        copiloto = std::make_unique<orbita::copiloto::Engine> (std::move (h));
+    }
+    return *copiloto;
+}
+
+std::vector<orbita::copiloto::ParamInfo> ApogeoProcessor::copilotoCatalog()
+{
+    orbita::copiloto::CatalogRules rules;
+    rules.allow = [] (const juce::String& id)
+    {
+        return ! id.startsWith ("mon_") && ! id.startsWith ("pol_");   // monitoreo e inversión de polaridad: solo a mano
+    };
+    rules.adjust = [] (orbita::copiloto::ParamInfo& p)
+    {
+        // ninguna banda de EQ se mueve más de ±6 dB
+        if (p.id.length() == 7 && p.id.startsWith ("b") && p.id.endsWith ("_gain")) { p.min = -6.0f; p.max = 6.0f; }
+        if (p.id == "ceiling") p.max = -0.1f;
+    };
+    return orbita::copiloto::catalogFromApvts (apvts, rules);
+}
+
+juce::String ApogeoProcessor::copilotoContext() const
+{
+    juce::String s;
+    const int style = getStyle();
+    const int target = juce::jlimit (0, (int) apogeo::kTargets.size() - 1, (int) std::lround (targetParam->load()));
+    s << "Estilo: " << juce::String::fromUTF8 (orbita::kStyles[(size_t) style].name)
+      << " | objetivo: " << juce::String::fromUTF8 (apogeo::kTargets[(size_t) target].name) << " (" << juce::String (getTargetLufs(), 1) << " LUFS)"
+      << " | techo: " << juce::String (getCeilingDb(), 1) << " dBTP\n";
+
+    const float il = loudness.integrated.load(), tp = truePeak.truePeakDb();
+    s << "Salida: integrado " << db1 (il) << " LUFS, corto plazo " << db1 (loudness.shortTerm.load())
+      << " LUFS, LRA " << juce::String (loudness.lra.load(), 1) << " LU, true peak " << db1 (tp) << " dBTP";
+    if (il > -70.0f && tp > -70.0f) s << ", PLR " << juce::String (tp - il, 1) << " dB";
+    s << "\nEntrada: integrado " << db1 (inLoudness.integrated.load()) << " LUFS, true peak " << db1 (inTruePeak.truePeakDb()) << " dBTP\n";
+    s << juce::String::fromUTF8 ("Limitador: reducci\xc3\xb3n reciente ") << juce::String (grRecentDb.load(), 1) << " dB"
+      << " | latencia " << juce::String (juce::roundToInt (1000.0 * latencySamples.load() / juce::jmax (1.0, currentSampleRate.load()))) << " ms";
+    if (hostBpm.load() > 0.0) s << " | BPM " << juce::String (hostBpm.load(), 1);
+    s << "\n";
+
+    s << juce::String::fromUTF8 ("An\xc3\xa1lisis del tema: ");
+    if (! analysis.valid)
+        s << (analysisState == AnalysisState::listening ? juce::String ("escuchando...") : juce::String::fromUTF8 ("todav\xc3\xad" "a no se analiz\xc3\xb3 (bot\xc3\xb3n ANALIZAR Y MASTERIZAR)"));
+    else
+    {
+        s << "listo (" << juce::String (juce::roundToInt (analysisSeconds)) << " s escuchados), " << analysis.drops << " drops, " << analysis.breaks
+          << " breaks, side/mid " << juce::String (analysis.sideRatio, 2) << "\n";
+        static const int bands[] { 3, 6, 9, 12, 15, 18, 21, 24, 27 };
+        double mean = 0.0;
+        for (int b : bands) mean += analysis.loudSpectrum[(size_t) b] - orbita::styleCurveDb (orbita::kStyles[(size_t) style], orbita::thirdCentre (b));
+        mean /= (double) std::size (bands);
+        s << juce::String::fromUTF8 ("Curva tonal contra el estilo (dB; + sobra, - falta): ");
+        for (int b : bands)
+        {
+            const double d = analysis.loudSpectrum[(size_t) b] - orbita::styleCurveDb (orbita::kStyles[(size_t) style], orbita::thirdCentre (b)) - mean;
+            s << juce::String (juce::roundToInt (orbita::thirdCentre (b))) << " Hz " << (d >= 0 ? "+" : "") << juce::String (d, 1) << "; ";
+        }
+    }
+    s << "\n";
+    if (! problems.isEmpty()) s << "Problemas detectados: " << problems.joinIntoString (" | ") << "\n";
+
+    if (auto* r = getReference())
+    {
+        s << "Referencia cargada: " << r->name << " (" << juce::String (r->lufs, 1) << " LUFS, LRA " << juce::String (r->lra, 1)
+          << " LU, true peak " << juce::String (r->truePeak, 1) << " dBTP, side/mid " << juce::String (r->sideRatio, 2) << ")";
+        if (analysis.valid)
+        {
+            s << juce::String::fromUTF8 ("\nTono del tema contra la referencia (dB; + el tema tiene m\xc3\xa1s): ");
+            for (int b : { 3, 6, 9, 12, 15, 18, 21, 24, 27 })
+            {
+                const float d = analysis.loudSpectrum[(size_t) b] - r->spectrum[(size_t) b];
+                s << juce::String (juce::roundToInt (orbita::thirdCentre (b))) << " Hz " << (d >= 0 ? "+" : "") << juce::String (d, 1) << "; ";
+            }
+        }
+        s << "\n";
+    }
+    if (isMonitoring()) s << juce::String::fromUTF8 ("Monitoreo activo (no exportar as\xc3\xad): ") <<monitoringDescription() << "\n";
+    return s;
 }

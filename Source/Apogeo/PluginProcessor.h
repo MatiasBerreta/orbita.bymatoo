@@ -14,6 +14,8 @@
 #include "../Common/Stereo.h"
 #include "../Common/Analyzer.h"
 #include "../Common/Output.h"
+#include "../Common/Copiloto/Copiloto.h"
+#include "../Common/Copiloto/ApvtsCatalog.h"
 
 namespace apogeo
 {
@@ -154,7 +156,14 @@ public:
     bool isMonitoring() const;                        // algo de monitoreo activo (no exportar así)
     juce::String monitoringDescription() const;
 
+    // COPILOTO (Etapa 3): chat con Claude que decide parámetros. Hilo de mensajes; nunca toca el audio.
+    orbita::copiloto::Engine& getCopiloto();
+    juce::String copilotoContext() const;
+    std::vector<orbita::copiloto::ParamInfo> copilotoCatalog();
+
 private:
+    std::unique_ptr<orbita::copiloto::Engine> copiloto;
+    orbita::copiloto::ParamHistory copilotoHistory;
     orbita::Monitor monitor;
     orbita::Dither dither;
     static constexpr int kRing = 1 << 17;

@@ -33,6 +33,12 @@ jobs:
           mkdir -p snapshots && cd snapshots
           ../build/UISnapshot_artefacts/Release/UISnapshot.exe
 
+      - name: COPILOTO test (API simulada, sin red ni API key)
+        shell: bash
+        run: |
+          cd snapshots
+          ../build/CopilotoTest_artefacts/Release/CopilotoTest.exe
+
       - name: Upload UI snapshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -46,13 +52,16 @@ jobs:
           curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip
           7z x -y pluginval.zip > /dev/null
           ./pluginval.exe --strictness-level 10 --verbose --validate "build/ApogeoByMatoo_artefacts/Release/VST3/APOGEO_BYMATOO.vst3"
+          ./pluginval.exe --strictness-level 10 --validate "build/SateliteByMatoo_artefacts/Release/VST3/SATELITE_BYMATOO.vst3"
 
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item -Recurse build/ApogeoByMatoo_artefacts/Release/VST3/APOGEO_BYMATOO.vst3 dist/
+          Copy-Item -Recurse build/SateliteByMatoo_artefacts/Release/VST3/SATELITE_BYMATOO.vst3 dist/
           Copy-Item INSTALAR.txt dist/
+          Copy-Item docs/SATELITE-INSTALAR.txt dist/
           Compress-Archive -Path dist/* -DestinationPath ORBITA.BYMATOO-Windows-VST3.zip -Force
 
       - name: Upload build

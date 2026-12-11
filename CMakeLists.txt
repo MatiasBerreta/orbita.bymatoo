@@ -43,7 +43,7 @@ juce_add_plugin(ApogeoByMatoo
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
-    EDITOR_WANTS_KEYBOARD_FOCUS FALSE
+    EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     VST3_CATEGORIES Fx Mastering Analyzer
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
@@ -78,6 +78,12 @@ if(ORB_BUILD_TESTS)
     target_compile_definitions(UISnapshot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1
         JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="APOGEO.BYMATOO" JucePlugin_VersionString="1.0.0")
     target_link_libraries(UISnapshot PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+
+    # COPILOTO (Etapa 3): límites, pedido, respuestas y charla con API simulada (sin red ni API key)
+    juce_add_console_app(CopilotoTest PRODUCT_NAME "CopilotoTest")
+    target_sources(CopilotoTest PRIVATE Tests/CopilotoTest.cpp)
+    target_compile_definitions(CopilotoTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1)
+    target_link_libraries(CopilotoTest PRIVATE juce::juce_gui_basics juce::juce_recommended_config_flags)
 endif()
 
 #==============================================================================

@@ -717,7 +717,7 @@ public:
         if (st == S::listening)
         {
             const double s = proc.analysisSeconds;
-            r.line ("ESTADO", juce::String (s, 0) + " de " + juce::String ((int) ApogeoProcessor::kAnalysisNeeded) + " s", Colours::accent);
+            r.line ("ESTADO", juce::String (juce::roundToInt (s)) + " de " + juce::String ((int) ApogeoProcessor::kAnalysisNeeded) + " s", Colours::accent);
         }
         else
             r.line ("ESTADO", st == S::done ? juce::String ("master aplicado") : utf ("listo para analizar"),
@@ -727,7 +727,7 @@ public:
         if (proc.analysis.valid)
         {
             r.line ("SECCIONES", juce::String (proc.analysis.drops) + utf (" drops \xc2\xb7 ") + juce::String (proc.analysis.breaks) + " breaks");
-            r.line ("DROPS", juce::String (proc.analysis.dropSeconds, 0) + " s analizados");
+            r.line ("DROPS", juce::String (juce::roundToInt (proc.analysis.dropSeconds)) + " s en drops");
         }
         else
             r.line ("SECCIONES", utf ("\xe2\x80\x94"));

@@ -1,6 +1,7 @@
 // Prueba de punta a punta: pasa ~20 s de un "tema" sintético (kick, bajo, hats y pad estéreo)
 // por processBlock, deja correr la interfaz y guarda capturas PNG del editor.
 #include "../Source/Apogeo/PluginProcessor.h"
+#include "../Source/Apogeo/PluginEditor.h"
 
 static void pump (int ms)
 {
@@ -126,6 +127,52 @@ int main()
             return 1;
         }
         pump (300);
+    }
+
+    // COPILOTO con API simulada (sin red ni key real): catálogo real de APOGEO, límites y deshacer
+    {
+        auto& cp = proc->getCopiloto();
+        orbita::copiloto::Settings cs;
+        cs.apiKey = "sk-ant-test";
+        cp.setSettingsForTest (cs);
+        const float g0 = proc->apvts.getRawParameterValue ("b5_gain")->load();
+        const float c0 = proc->apvts.getRawParameterValue ("ceiling")->load();
+        const float m0 = proc->apvts.getRawParameterValue ("mon_mode")->load();
+        bool contextOk = false;
+        cp.setTransport ([&contextOk] (const orbita::copiloto::Settings&, const juce::String& body, juce::String& resp, orbita::copiloto::Connection&)
+        {
+            contextOk = body.contains ("Salida: integrado") && body.contains ("b5_gain") && ! body.contains ("mon_mode |");
+            resp = R"({"content":[{"type":"text","text":"Listo."},{"type":"tool_use","id":"t1","name":"aplicar_cambios","input":{"explicacion":"Mas aire arriba y techo seguro.","cambios":[)"
+                   R"({"instancia":"","parametro":"b5_gain","valor":12,"motivo":"aire"},)"
+                   R"({"instancia":"","parametro":"ceiling","valor":0,"motivo":"techo"},)"
+                   R"({"instancia":"","parametro":"mon_mode","valor":3,"motivo":"no permitido"}]}}],"stop_reason":"tool_use"})";
+            return 200;
+        });
+        cp.send (juce::String::fromUTF8 ("m\xc3\xa1s aire arriba"));
+        cp.waitIdle (5000);
+        const float g1 = proc->apvts.getRawParameterValue ("b5_gain")->load();
+        const float c1 = proc->apvts.getRawParameterValue ("ceiling")->load();
+        const float m1 = proc->apvts.getRawParameterValue ("mon_mode")->load();
+        std::printf ("copiloto: b5_gain %.2f -> %.2f, techo %.2f -> %.2f, mon_mode %.0f -> %.0f, contexto %s\n",
+                     g0, g1, c0, c1, m0, m1, contextOk ? "ok" : "MAL");
+        if (! contextOk || std::abs (g1 - juce::jmin (6.0f, g0 + 6.0f)) > 0.01f || std::abs (c1 + 0.1f) > 0.01f || m1 != m0)
+        {
+            std::printf ("FALLA: COPILOTO no respeta los limites de APOGEO\n");
+            return 1;
+        }
+        auto* apEd = dynamic_cast<ApogeoEditor*> (ed.get());
+        if (apEd != nullptr) apEd->showCopiloto (true);
+        pump (300);
+        snap (*ed, "ui_apogeo_copiloto.png");
+        cp.undo();
+        if (std::abs (proc->apvts.getRawParameterValue ("b5_gain")->load() - g0) > 0.01f
+            || std::abs (proc->apvts.getRawParameterValue ("ceiling")->load() - c0) > 0.01f)
+        {
+            std::printf ("FALLA: deshacer de COPILOTO no restaura\n");
+            return 1;
+        }
+        if (apEd != nullptr) apEd->showCopiloto (false);
+        pump (100);
     }
 
     // una captura por pestaña de módulo

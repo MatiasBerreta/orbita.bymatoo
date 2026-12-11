@@ -49,6 +49,7 @@ SateliteEditor::SateliteEditor (SateliteProcessor& p)
     addPage ("ESPACIO", new SpacePage (proc));
     addPage ("GRAVES", new LowPage (proc));
     addPage ("MEZCLA", new MixPage (proc));
+    addPage ("COPILOTO", new CopilotoPage (proc));
 
     faderSlider.setSliderStyle (juce::Slider::LinearVertical);
     faderSlider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);

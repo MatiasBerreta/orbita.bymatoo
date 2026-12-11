@@ -47,6 +47,7 @@ SateliteProcessor::SateliteProcessor()
 SateliteProcessor::~SateliteProcessor()
 {
     stopTimer();
+    copiloto.reset();   // corta el pedido en curso a la API (si hay)
     if (slotIndex >= 0)
     {
         int me = slotIndex;
@@ -457,6 +458,7 @@ void SateliteProcessor::tick()
     analyzer.update();
     if (refOn.on()) refAnalyzer.update();
     applyCommands();
+    if (++paramPublishCounter % 15 == 0) publishParams();   // ~1 vez por segundo (para COPILOTO)
 
     // secciones: con kick sonando = drop, sin kick = intro/break (con 1 s de confirmación)
     {
@@ -731,4 +733,177 @@ juce::String SateliteProcessor::runCommand (const juce::String& text)
     for (auto& a : res.actions) setParamOf (a.slot, a.id, a.value);
     lastMessage = res.reply;
     return res.reply;
+}
+
+//==============================================================================
+// COPILOTO (Etapa 3, opcional)
+//==============================================================================
+bool SateliteProcessor::copilotoAllows (const juce::String& id)
+{
+    // solo a mano: A/B, polaridad, retardo de fase, escucha de la referencia y fuerza del balance
+    static const juce::StringArray manualOnly { "ab", "pol", "phase_delay", "ref_on", "bal_strength" };
+    return ! manualOnly.contains (id);
+}
+
+void SateliteProcessor::publishParams()
+{
+    if (slotIndex < 0) return;
+    std::vector<std::pair<juce::String, float>> v;
+    v.reserve (200);
+    for (auto* p : getParameters())
+        if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p); rp != nullptr && copilotoAllows (rp->getParameterID()))
+            v.push_back ({ rp->getParameterID(), rp->convertFrom0to1 (rp->getValue()) });
+    auto& s = network->slot (slotIndex);
+    std::lock_guard<std::mutex> lk (s.paramsMutex);
+    s.params.swap (v);
+}
+
+juce::String SateliteProcessor::slotLabel (int i) const
+{
+    auto nameOf = [this] (int k) { return (k == slotIndex ? getInstanceName() : network->slot (k).name).trim(); };
+    if (i < 0 || slotIndex < 0) return getInstanceName().trim();
+    auto n = nameOf (i);
+    if (n.isEmpty()) n = "Pista " + juce::String (i + 1);
+    for (int j : network->usedSlots())
+        if (j != i && nameOf (j).equalsIgnoreCase (n))
+            return n + " #" + juce::String (i + 1);   // nombres repetidos: se agrega el lugar
+    return n;
+}
+
+std::vector<orbita::copiloto::ParamInfo> SateliteProcessor::copilotoCatalog()
+{
+    using orbita::copiloto::ParamInfo;
+    orbita::copiloto::CatalogRules rules;
+    rules.allow = [] (const juce::String& id) { return copilotoAllows (id); };
+    rules.adjust = [] (ParamInfo& p)
+    {
+        if (p.id == "fader") { p.min = -30.0f; p.max = 6.0f; p.maxStep = 6.0f; }        // mismo rango que el balance automático
+        if (p.id.startsWith ("eq") && p.id.endsWith ("_gain")) { p.min = juce::jmax (p.min, -6.0f); p.max = juce::jmin (p.max, 6.0f); }
+    };
+    copilotoTargets.clear();
+    const auto ownLabel = slotLabel (slotIndex);
+    const auto mine = orbita::copiloto::catalogFromApvts (apvts, rules, ownLabel);
+    std::vector<ParamInfo> out (mine);
+    copilotoTargets[ownLabel] = { slotIndex, slotIndex >= 0 ? network->slot (slotIndex).serial.load() : 0u };
+    if (slotIndex < 0) return out;
+
+    for (int i : network->usedSlots())
+    {
+        if (i == slotIndex) continue;
+        auto& s = network->slot (i);
+        std::vector<std::pair<juce::String, float>> vals;
+        {
+            std::lock_guard<std::mutex> lk (s.paramsMutex);
+            vals = s.params;
+        }
+        if (vals.empty()) continue;   // todavía no publicó (o es de otra versión)
+        const auto label = slotLabel (i);
+        copilotoTargets[label] = { i, s.serial.load() };
+        for (auto p : mine)   // todas las instancias tienen los mismos parámetros: misma definición
+        {
+            auto it = std::find_if (vals.begin(), vals.end(), [&p] (const auto& v) { return v.first == p.id; });
+            if (it == vals.end()) continue;
+            p.value = it->second;
+            p.target = label;
+            out.push_back (std::move (p));
+        }
+    }
+    return out;
+}
+
+juce::String SateliteProcessor::copilotoContext() const
+{
+    auto u = [] (const char* s) { return juce::String::fromUTF8 (s); };
+    auto lufs = [] (float v) { return v < -69.0f ? juce::String ("--") : juce::String (v, 1); };
+    juce::String s;
+    s << "Esta instancia: " << slotLabel (slotIndex) << " (" << kLevels[(size_t) getLevel()] << ", " << kTypes[(size_t) getType()].name << ")\n";
+    if (hostBpm.load() > 0.0) s << "BPM de Ableton: " << juce::String (hostBpm.load(), 1) << "\n";
+    s << u ("An\xc3\xa1lisis global (bot\xc3\xb3n ANALIZAR): ")
+      << (analyzeState.load() == kMeasuring ? juce::String ("midiendo") : analyzeState.load() == kDone ? juce::String ("hecho") : juce::String ("no se hizo en esta sesi") + u ("\xc3\xb3n"))
+      << "\n";
+    if (slotIndex < 0)
+    {
+        s << u ("Esta instancia no est\xc3\xa1 en la Red (trabaja sola).\n");
+        return s;
+    }
+
+    static const float octaves[] { 63.0f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f };
+    int octBand[9];
+    for (int o = 0; o < 9; ++o)
+    {
+        int best = 0;
+        for (int k = 1; k < kBands; ++k)
+            if (std::abs (std::log2 (bandCentreHz (k) / octaves[o])) < std::abs (std::log2 (bandCentreHz (best) / octaves[o]))) best = k;
+        octBand[o] = best;
+    }
+
+    s << u ("Instancias en la Red (nombre | nivel | tipo | grupo | loudness activo de entrada LUFS | corto plazo de salida LUFS | pico de entrada dBFS | fader dB | mute):\n");
+    for (int i : network->usedSlots())
+    {
+        auto& sl = network->slot (i);
+        const int lvl = juce::jlimit (0, 1, sl.level.load()), typ = juce::jlimit (0, (int) kTypes.size() - 1, sl.type.load()),
+                  grp = juce::jlimit (0, (int) kGroups.size() - 1, sl.group.load());
+        s << "- " << slotLabel (i) << " | " << kLevels[(size_t) lvl] << " | " << kTypes[(size_t) typ].name << " | " << u (kGroups[(size_t) grp])
+          << " | " << lufs (sl.activeLufs.load()) << " | " << lufs (sl.shortTermOut.load()) << " | " << lufs (sl.peakInDb.load())
+          << " | " << juce::String (sl.faderDb.load(), 1) << " | " << (sl.muted.load() ? "muteado" : "no") << "\n";
+    }
+    s << u ("Espectro promedio de salida por octava (dB; 63 125 250 500 1k 2k 4k 8k 16k Hz):\n");
+    for (int i : network->usedSlots())
+    {
+        auto& sl = network->slot (i);
+        if (sl.spectrum[(size_t) octBand[4]].load() <= -99.0f) continue;
+        s << "- " << slotLabel (i) << ":";
+        for (int o = 0; o < 9; ++o) s << " " << juce::String (juce::roundToInt (sl.spectrum[(size_t) octBand[o]].load()));
+        s << "\n";
+    }
+    s << u ("Balance de referencia por tipo (LU relativos al kick): ");
+    for (size_t t = 0; t < kTypes.size(); ++t)
+        s << kTypes[t].name << " " << juce::String (kTypes[t].relLu, 1) << (t + 1 < kTypes.size() ? ", " : "\n");
+    return s;
+}
+
+orbita::copiloto::Engine& SateliteProcessor::getCopiloto()
+{
+    if (copiloto == nullptr)
+    {
+        orbita::copiloto::Host h;
+        h.role = juce::String::fromUTF8 (
+            "Est\xc3\xa1s dentro de SATELITE, el plugin de mezcla (Etapa 2). Hay una instancia en cada canal y en cada bus del proyecto "
+            "de Ableton, y todas se ven por la Red: pod\xc3\xa9s cambiar par\xc3\xa1metros de cualquier instancia del cat\xc3\xa1logo. "
+            "Cadena de cada instancia: ENTRADA (trim) -> LIMPIEZA (HPF, LPF, gate) -> EQ (4 bandas con M/S y din\xc3\xa1mica, anti-choque, "
+            "supresor de resonancias) -> de-esser -> DIN\xc3\x81MICA (compresor, multibanda, paralela, transientes, clipper) -> saturaci\xc3\xb3n -> "
+            "EST\xc3\x89REO (paneo, ancho) -> GRAVES (ducking con el kick, mono) -> rider -> ESPACIO (reverb y delay) -> MEZCLA (secciones drop/break, salida) -> FADER. "
+            "Para pedidos de volumen us\xc3\xa1 el fader (o sec_drop / sec_break con sec_on si el pedido es solo en el drop o en el break). "
+            "El nivel de cada pista se compara por loudness activo; respet\xc3\xa1 la mezcla del productor y mov\xc3\xa9 lo m\xc3\xadnimo.");
+        h.context = [this] { return copilotoContext(); };
+        h.catalog = [this] { return copilotoCatalog(); };
+        h.apply = [this] (const std::vector<orbita::copiloto::Applied>& changes, const juce::String& label)
+        {
+            satelite::Snapshot snap { label, 0, {} };
+            struct Todo { int slot; juce::String id; float value; };
+            std::vector<Todo> todo;
+            for (auto& c : changes)
+            {
+                auto it = copilotoTargets.find (c.target);
+                if (it == copilotoTargets.end()) continue;
+                const int slot = it->second.first;
+                if (slot >= 0 && network->slot (slot).serial.load() != it->second.second) continue;   // la instancia se borró
+                if (slot >= 0)
+                {
+                    satelite::Snapshot::Entry* e = nullptr;
+                    for (auto& x : snap.entries) if (x.slot == slot) e = &x;
+                    if (e == nullptr) { snap.entries.push_back ({ slot, it->second.second, {} }); e = &snap.entries.back(); }
+                    e->values.push_back ({ c.id, c.before });
+                }
+                todo.push_back ({ slot, c.id, c.after });
+            }
+            if (todo.empty()) return false;
+            if (slotIndex >= 0) network->pushSnapshot (std::move (snap));
+            for (auto& t : todo) setParamOf (t.slot, t.id, t.value);
+            return true;
+        };
+        h.undo = [this] { return slotIndex >= 0 && network->undo().isNotEmpty(); };
+        copiloto = std::make_unique<orbita::copiloto::Engine> (std::move (h));
+    }
+    return *copiloto;
 }

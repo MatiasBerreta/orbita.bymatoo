@@ -5,6 +5,7 @@
 #include "PluginProcessor.h"
 #include "../Common/OrbitaLookAndFeel.h"
 #include "ModuleViews.h"
+#include "../Common/Copiloto/ChatView.h"
 
 namespace apogeo
 {
@@ -97,6 +98,13 @@ private:
 
     juce::ComboBox targetBox;
     juce::TextButton resetButton { "RESET" }, undoButton { "DESHACER" }, redoButton { "REHACER" };
+
+    // COPILOTO: chat con Claude, ocupa el lugar del espectro, el estéreo y el historial
+    juce::TextButton copilotoButton { "COPILOTO" };
+    std::unique_ptr<orbita::copiloto::ChatView> chat;
+public:
+    void showCopiloto (bool open);
+private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> targetAttach;
 
     // módulos de la cadena, con pestañas

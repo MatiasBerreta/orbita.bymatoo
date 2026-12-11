@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Components.h"
+#include "../../Common/Copiloto/ChatView.h"
 
 namespace satelite::ui
 {
@@ -215,5 +216,34 @@ private:
     Knob depth, att, hold, rel, freq, monoFreq, phaseDelay;
     juce::TextButton autoBtn { "AUTO" };
     juce::Rectangle<int> duckArea, phaseArea, monoArea, keyArea, duckInfo, phaseInfo;
+};
+
+//==============================================================================
+// COPILOTO (opcional): chat con Claude que ve toda la Red. Se crea recién al abrir la pestaña.
+class CopilotoPage : public Page
+{
+public:
+    explicit CopilotoPage (SateliteProcessor& p) : proc (p) {}
+
+    void visibilityChanged() override
+    {
+        if (! isVisible() || chat != nullptr) return;
+        const orbita::copiloto::Palette pal { C::bg, C::panel, C::panelHi, C::stroke, C::text, C::textDim, C::accent, C::warn, C::danger };
+        juce::StringArray examples;
+        examples.add (juce::String::fromUTF8 ("que el bajo protagonice en el drop"));
+        examples.add (juce::String::fromUTF8 ("voz m\xc3\xa1s al frente"));
+        examples.add (juce::String::fromUTF8 ("baj\xc3\xa1 un poco los hats y abr\xc3\xad los pads"));
+        examples.add (juce::String::fromUTF8 ("el kick y el bajo chocan, arreglalo"));
+        examples.add (juce::String::fromUTF8 ("\xc2\xbf" "qu\xc3\xa9 pista est\xc3\xa1 demasiado fuerte?"));
+        chat = std::make_unique<orbita::copiloto::ChatView> (proc.getCopiloto(), pal, examples);
+        addAndMakeVisible (*chat);
+        resized();
+    }
+
+    void resized() override { if (chat != nullptr) chat->setBounds (getLocalBounds()); }
+
+private:
+    SateliteProcessor& proc;
+    std::unique_ptr<orbita::copiloto::ChatView> chat;
 };
 } // namespace satelite::ui
