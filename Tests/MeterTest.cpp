@@ -5,6 +5,7 @@
 #include <vector>
 #include "../Source/Common/LoudnessMeter.h"
 #include "../Source/Common/PeakMeters.h"
+#include "../Source/Common/InputStage.h"
 
 namespace
 {
@@ -131,6 +132,51 @@ int main()
         check ("correlacion L=-R", c.value.load(), -1.0, 0.01);
     }
 
+
+    // ===== Etapa de entrada =====
+    {
+        std::printf ("\n=== Etapa de entrada ===\n");
+        const double sr = 48000.0;
+        auto rmsDb = [] (const std::vector<float>& v, size_t from)
+        {
+            double e = 0.0;
+            for (size_t i = from; i < v.size(); ++i) e += (double) v[i] * v[i];
+            return 10.0 * std::log10 (e / (double) (v.size() - from) + 1e-30);
+        };
+        auto runSine = [&] (orbita::InputStage::Settings s, double hz, double amp, double dc, std::vector<float>& l, std::vector<float>& r)
+        {
+            orbita::InputStage st; st.prepare (sr); st.setSettings (s);
+            const int n = (int) (2.0 * sr);
+            l.assign ((size_t) n, 0.0f); r.assign ((size_t) n, 0.0f);
+            for (int i = 0; i < n; ++i)
+                l[(size_t) i] = r[(size_t) i] = (float) (amp * std::sin (2.0 * pi * hz * i / sr) + dc);
+            for (int done = 0; done < n; done += 512)
+            {
+                float* ch[2] { l.data() + done, r.data() + done };
+                st.process (ch, 2, std::min (512, n - done));
+            }
+        };
+        std::vector<float> l, r;
+        orbita::InputStage::Settings s;
+
+        s.subsonic = false;
+        runSine (s, 1000.0, 0.0, 0.5, l, r);
+        check ("DC 0.5 removido (residuo < -60 dBFS)", rmsDb (l, l.size() / 2) < -60.0 ? 1.0 : 0.0, 1.0, 0.0);
+
+        s = {}; s.subFreq = 25.0f; s.subOrder = 4;
+        runSine (s, 10.0, 0.5, 0.0, l, r);
+        const double ref10 = 20.0 * std::log10 (0.5 / std::sqrt (2.0));
+        check ("subsonico 25 Hz/24 dB: 10 Hz atenuado (dB)", rmsDb (l, l.size() / 2) - ref10, -32.0, 3.0);
+        runSine (s, 1000.0, 0.5, 0.0, l, r);
+        check ("subsonico: 1 kHz intacto (dB)", rmsDb (l, l.size() / 2) - ref10, 0.0, 0.05);
+
+        s = {}; s.subsonic = false; s.gainDb = -6.0f; s.invertR = true; s.balance = 0.5f;
+        runSine (s, 1000.0, 0.5, 0.0, l, r);
+        check ("ganancia -6 dB + balance 50% a la derecha (L)", rmsDb (l, l.size() / 2) - ref10, -6.0 - 6.02, 0.1);
+        check ("ganancia -6 dB (R)", rmsDb (r, r.size() / 2) - ref10, -6.0, 0.1);
+        const size_t mid = l.size() / 2 + 3;
+        check ("polaridad R invertida", (l[mid] * r[mid] < 0.0f) ? 1.0 : 0.0, 1.0, 0.0);
+    }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;
 }

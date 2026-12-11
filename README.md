@@ -4,7 +4,7 @@ Suite de **mezcla y mastering con asistente de IA** para Windows (VST3, pensada 
 
 | Plugin | Etapa | Estado |
 |---|---|---|
-| **APOGEO.BYMATOO** | Mastering (va en el Master) | Módulo 1 de 10 listo: medición |
+| **APOGEO.BYMATOO** | Mastering (va en el Master) | Módulos 1 y 2 de 10 listos: medición y etapa de entrada |
 | **SATELITE.BYMATOO** | Mezcla por canal y por bus, instancias comunicadas | Pendiente (Etapa 2) |
 | **COPILOTO** | Chat de IA dentro de los dos plugins (Claude con tu API key) | Pendiente (Etapa 3) |
 

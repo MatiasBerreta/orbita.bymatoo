@@ -74,6 +74,39 @@ public:
         g.drawRoundedRectangle (r, 7.0f, 1.0f);
     }
 
-    juce::Font getTextButtonFont (juce::TextButton&, int h) override { return font (juce::jmin (14.0f, h * 0.42f), true, 0.06f); }
+    juce::Font getTextButtonFont (juce::TextButton&, int h) override { return font (juce::jmin (13.0f, h * 0.42f), true, 0.06f); }
+
+    void drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float pos,
+                           float startAngle, float endAngle, juce::Slider& s) override
+    {
+        using namespace juce;
+        const float size = (float) jmin (w, h) - 4.0f;
+        auto r = Rectangle<float> ((float) x, (float) y, (float) w, (float) h).withSizeKeepingCentre (size, size);
+        const float cx = r.getCentreX(), cy = r.getCentreY(), rad = size * 0.5f;
+        const float angle = startAngle + pos * (endAngle - startAngle);
+
+        Path track;
+        track.addCentredArc (cx, cy, rad - 3.0f, rad - 3.0f, 0.0f, startAngle, endAngle, true);
+        g.setColour (Colours::stroke);
+        g.strokePath (track, PathStrokeType (3.0f, PathStrokeType::curved, PathStrokeType::rounded));
+
+        // los parámetros bipolares (mín < 0 < máx) se pintan desde el centro
+        const bool bipolar = s.getMinimum() < 0.0 && s.getMaximum() > 0.0;
+        const float from = bipolar ? startAngle + (float) s.valueToProportionOfLength (0.0) * (endAngle - startAngle) : startAngle;
+        Path value;
+        value.addCentredArc (cx, cy, rad - 3.0f, rad - 3.0f, 0.0f, jmin (from, angle), jmax (from, angle), true);
+        g.setColour (s.isEnabled() ? Colours::accent : Colours::textDim);
+        g.strokePath (value, PathStrokeType (3.0f, PathStrokeType::curved, PathStrokeType::rounded));
+
+        g.setColour (Colours::panelHi);
+        g.fillEllipse (r.reduced (8.0f));
+        g.setColour (Colours::stroke);
+        g.drawEllipse (r.reduced (8.0f), 1.0f);
+
+        const float inner = rad - 12.0f;
+        g.setColour (Colours::text);
+        g.drawLine (cx + std::sin (angle) * inner * 0.35f, cy - std::cos (angle) * inner * 0.35f,
+                    cx + std::sin (angle) * inner, cy - std::cos (angle) * inner, 2.0f);
+    }
 };
 } // namespace orbita::ui

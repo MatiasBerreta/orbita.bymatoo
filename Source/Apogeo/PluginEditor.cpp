@@ -19,6 +19,7 @@ const juce::Rectangle<int> kReadout { 16, 76, 300, 628 };
 const juce::Rectangle<int> kSpecPanel { 328, 76, 568, 396 };
 const juce::Rectangle<int> kGonioPanel { 908, 76, 276, 396 };
 const juce::Rectangle<int> kHistPanel { 328, 484, 856, 220 };
+const juce::Rectangle<int> kInputPanel { 16, 716, 1168, 128 };
 } // namespace
 
 namespace apogeo
@@ -47,7 +48,8 @@ void SpectrumView::paint (juce::Graphics& g)
         g.drawVerticalLine ((int) x, 0.0f, h - 14.0f);
         g.setColour (Colours::textDim);
         const juce::String label = f >= 1000.0f ? juce::String ((int) (f / 1000.0f)) + "k" : juce::String ((int) f);
-        g.drawText (label, juce::Rectangle<float> (x - 20.0f, h - 13.0f, 40.0f, 12.0f), juce::Justification::centred);
+        g.drawText (label, juce::Rectangle<float> (juce::jmin (x - 20.0f, w - 40.0f), h - 13.0f, 40.0f, 12.0f),
+                    x > w - 20.0f ? juce::Justification::right : juce::Justification::centred);
     }
     for (float db = kSpecTop; db >= kSpecBottom + 1.0f; db -= 12.0f)
     {
@@ -196,7 +198,7 @@ void LoudnessHistory::paint (juce::Graphics& g)
         g.setColour (Colours::grid);
         g.drawHorizontalLine ((int) yFor (l), 28.0f, w);
         g.setColour (Colours::textDim);
-        g.drawText (juce::String ((int) l), juce::Rectangle<float> (0.0f, yFor (l) - 6.0f, 26.0f, 12.0f), juce::Justification::right);
+        g.drawText (juce::String ((int) l), juce::Rectangle<float> (0.0f, juce::jmax (0.0f, yFor (l) - 6.0f), 26.0f, 12.0f), juce::Justification::right);
     }
     g.drawText ("-60 s", juce::Rectangle<float> (28.0f, h + 2.0f, 60.0f, 12.0f), juce::Justification::left);
     g.drawText ("ahora", juce::Rectangle<float> (w - 60.0f, h + 2.0f, 60.0f, 12.0f), juce::Justification::right);
@@ -281,7 +283,30 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     addAndMakeVisible (gonio);
     addAndMakeVisible (history);
 
-    setSize (1200, 720);
+    // 1 · Entrada
+    using orbita::ui::Knob;
+    using orbita::ui::Toggle;
+    auto dbFmt = [] (double v) { return (v > 0.0 ? "+" : "") + juce::String (v, 1) + " dB"; };
+    gainKnob = std::make_unique<Knob> (proc.apvts, "in_gain", "GANANCIA", dbFmt);
+    subKnob = std::make_unique<Knob> (proc.apvts, "sub_freq", utf ("SUBS\xc3\x93NICO"), [] (double v) { return juce::String (v, 1) + " Hz"; });
+    balanceKnob = std::make_unique<Knob> (proc.apvts, "balance", "BALANCE L/R", [] (double v)
+    {
+        const int p = (int) std::lround (v);
+        return p == 0 ? juce::String ("CENTRO") : (p < 0 ? "L " + juce::String (-p) + "%" : "R " + juce::String (p) + "%");
+    });
+    autoBtn = std::make_unique<Toggle> (proc.apvts, "in_auto", "AUTO GAIN");
+    dcBtn = std::make_unique<Toggle> (proc.apvts, "dc_on", "QUITAR DC");
+    subBtn = std::make_unique<Toggle> (proc.apvts, "sub_on", utf ("FILTRO SUBS\xc3\x93NICO"));
+    polLBtn = std::make_unique<Toggle> (proc.apvts, "pol_l", utf ("\xc3\x98 INVERTIR L"));
+    polRBtn = std::make_unique<Toggle> (proc.apvts, "pol_r", utf ("\xc3\x98 INVERTIR R"));
+    autoBtn->setTooltip ("Lleva la entrada a -18 LUFS integrados (true peak <= -3 dBTP). Reproduci el tema unos segundos.");
+    slopeBox.addItemList ({ "12 dB/oct", "24 dB/oct", "48 dB/oct" }, 1);
+    slopeAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "sub_slope", slopeBox);
+    for (juce::Component* c : std::initializer_list<juce::Component*> { gainKnob.get(), subKnob.get(), balanceKnob.get(), autoBtn.get(), dcBtn.get(),
+                                                                        subBtn.get(), polLBtn.get(), polRBtn.get(), &slopeBox })
+        addAndMakeVisible (c);
+
+    setSize (1200, 860);
     startTimerHz (30);
 }
 
@@ -296,6 +321,15 @@ void ApogeoEditor::resized()
     readoutArea = kReadout;
     targetBox.setBounds (850, 18, 250, 28);
     resetButton.setBounds (1114, 18, 70, 28);
+    gainKnob->setBounds (316, 738, 84, 100);
+    autoBtn->setBounds (412, 754, 120, 28);
+    dcBtn->setBounds (412, 792, 120, 28);
+    subBtn->setBounds (548, 754, 150, 28);
+    slopeBox.setBounds (548, 792, 150, 28);
+    subKnob->setBounds (712, 738, 84, 100);
+    balanceKnob->setBounds (808, 738, 92, 100);
+    polLBtn->setBounds (916, 754, 110, 28);
+    polRBtn->setBounds (916, 792, 110, 28);
     spectrum.setBounds (kSpecPanel.reduced (14).withTrimmedTop (22));
     gonio.setBounds (kGonioPanel.reduced (14).withTrimmedTop (22));
     history.setBounds (kHistPanel.reduced (14).withTrimmedTop (22));
@@ -333,6 +367,7 @@ void ApogeoEditor::timerCallback()
         history.push (proc.loudness.shortTerm.load(), proc.loudness.momentary.load());
 
     repaint (readoutArea);
+    repaint (kInputPanel.withWidth (290));
     spectrum.repaint();
     gonio.repaint();
     history.repaint();
@@ -409,16 +444,49 @@ void ApogeoEditor::paint (juce::Graphics& g)
     g.drawText (".BYMATOO", juce::Rectangle<int> (236, 22, 100, 18), juce::Justification::centredLeft);
     g.setColour (Colours::textDim);
     g.setFont (font (10.0f, true, 0.14f));
-    g.drawText (utf ("\xc3\x93RBITA \xc2\xb7 MASTERING \xc2\xb7 M\xc3\x93" "DULO 1: MEDICI\xc3\x93N"),
+    g.drawText (utf ("\xc3\x93RBITA \xc2\xb7 MASTERING \xc2\xb7 M\xc3\x93" "DULOS 1-2: MEDICI\xc3\x93N + ENTRADA"),
                 juce::Rectangle<int> (73, 44, 420, 14), juce::Justification::centredLeft);
     g.drawText ("OBJETIVO", juce::Rectangle<int> (760, 18, 82, 28), juce::Justification::centredRight);
 
     panel (g, kSpecPanel.toFloat(), "ESPECTRO");
     panel (g, kGonioPanel.toFloat(), utf ("EST\xc3\x89REO"));
     panel (g, kHistPanel.toFloat(), "LOUDNESS EN EL TIEMPO");
+    paintInputPanel (g);
 
     if (g.clipRegionIntersects (readoutArea))
         paintReadouts (g, readoutArea.toFloat());
+}
+
+void ApogeoEditor::paintInputPanel (juce::Graphics& g)
+{
+    panel (g, kInputPanel.toFloat(), utf ("1 · ENTRADA"));
+    auto r = juce::Rectangle<float> (32.0f, 744.0f, 264.0f, 90.0f);
+
+    const float integ = proc.inLoudness.integrated.load(), st = proc.inLoudness.shortTerm.load();
+    const float tp = proc.inTruePeak.truePeakDb();
+    auto line = [&] (const juce::String& label, const juce::String& value, juce::Colour c = Colours::text)
+    {
+        auto l = r.removeFromTop (22.0f);
+        g.setColour (Colours::textDim);
+        g.setFont (font (10.5f, true, 0.08f));
+        g.drawText (label, l, juce::Justification::centredLeft);
+        g.setColour (c);
+        g.setFont (font (13.0f));
+        g.drawText (value, l, juce::Justification::centredRight);
+    };
+    line ("ENTRADA INTEGRADO", fmt (integ) + " LUFS");
+    line ("ENTRADA CORTO PLAZO", fmt (st) + " LUFS");
+    line ("ENTRADA TRUE PEAK", fmt (tp) + " dBTP", tp > -0.1f ? Colours::danger : Colours::text);
+    const bool autoOn = proc.apvts.getRawParameterValue ("in_auto")->load() > 0.5f;
+    line ("AUTO GAIN", autoOn ? (integ > -70.0f ? utf ("ajustando \xe2\x86\x92 ") + fmt (proc.autoGainDb.load()) + " dB" : utf ("midiendo\xe2\x80\xa6"))
+                              : juce::String ("apagado"),
+          autoOn ? Colours::accent : Colours::textDim);
+
+    auto hint = juce::Rectangle<float> (1044.0f, 744.0f, 128.0f, 90.0f);
+    g.setColour (Colours::textDim);
+    g.setFont (font (10.0f, false));
+    g.drawFittedText (utf ("Pr\xc3\xb3ximos m\xc3\xb3" "dulos: EQ, din\xc3\xa1mica, saturaci\xc3\xb3n, est\xc3\xa9reo y loudness final."),
+                      hint.toNearestInt(), juce::Justification::topLeft, 6);
 }
 
 void ApogeoEditor::paintReadouts (juce::Graphics& g, juce::Rectangle<float> area)

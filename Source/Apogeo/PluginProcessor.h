@@ -4,6 +4,7 @@
 #include <array>
 #include "../Common/LoudnessMeter.h"
 #include "../Common/PeakMeters.h"
+#include "../Common/InputStage.h"
 
 namespace apogeo
 {
@@ -30,11 +31,11 @@ constexpr int kScopeFifoSize = 1 << 15;
 } // namespace apogeo
 
 //==============================================================================
-class ApogeoProcessor : public juce::AudioProcessor
+class ApogeoProcessor : public juce::AudioProcessor, private juce::Timer
 {
 public:
     ApogeoProcessor();
-    ~ApogeoProcessor() override = default;
+    ~ApogeoProcessor() override { stopTimer(); }
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
@@ -63,7 +64,12 @@ public:
     //==============================================================================
     juce::AudioProcessorValueTreeState apvts;
 
-    // Medición (se lee desde la interfaz)
+    // Medición de entrada (antes de procesar)
+    orbita::LoudnessMeter inLoudness;
+    orbita::TruePeakMeter inTruePeak;
+    std::atomic<float> autoGainDb { 0.0f };   // última sugerencia del gain staging automático
+
+    // Medición de salida (se lee desde la interfaz)
     orbita::LoudnessMeter loudness;
     orbita::TruePeakMeter truePeak;
     orbita::CorrelationMeter correlation;
@@ -84,6 +90,15 @@ private:
 
     std::atomic<float>* targetParam = nullptr;
     std::atomic<float>* ceilingParam = nullptr;
+
+    void timerCallback() override;
+    void updateInputStage();
+    orbita::InputStage inputStage;
+    std::atomic<float> *inGain = nullptr, *inAuto = nullptr, *dcOn = nullptr, *subOn = nullptr, *subFreq = nullptr,
+                       *subSlope = nullptr, *polL = nullptr, *polR = nullptr, *balance = nullptr;
+    std::atomic<bool> inResetRequested { false };
+    bool lastAuto = false;
+    double autoSince = 0.0;
     std::atomic<bool> resetRequested { false };
 
     juce::AbstractFifo scopeFifo { apogeo::kScopeFifoSize };
