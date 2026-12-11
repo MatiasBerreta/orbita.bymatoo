@@ -204,4 +204,195 @@ void CleanPage::paint (juce::Graphics& g)
     sectionTitle (g, filtArea, "FILTROS");
     sectionTitle (g, gateArea, "GATE / EXPANSOR");
 }
+//==============================================================================
+EqPage::EqPage (SateliteProcessor& p)
+    : proc (p), spectrum (p),
+      eqOn (p.apvts, "eq_on", "EQ"), unmaskOn (p.apvts, "unmask_on", "ANTI-CHOQUE"), resOn (p.apvts, "res_on", "RESONANCIAS"),
+      unmaskAmt (p.apvts, "unmask_amt", "CORTE MAX", dbf()), resDepth (p.apvts, "res_depth", "PROFUND.", dbf()),
+      resSens (p.apvts, "res_sens", "SENSIB.", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
+      resLo (p.apvts, "res_lo", "DESDE", hz()), resHi (p.apvts, "res_hi", "HASTA", hz())
+{
+    spectrum.response = [this] (double f) { return proc.eq.magnitude (f) * proc.clean.magnitude (f); };
+    addAndMakeVisible (spectrum);
+    addAndMakeVisible (handles);
+    for (int b = 0; b < EqModule::kNumBands; ++b)
+    {
+        auto* btn = bandBtns.add (new juce::TextButton (juce::String (b + 1)));
+        btn->setRadioGroupId (2001);
+        btn->setClickingTogglesState (true);
+        btn->onClick = [this, b] { selectBand (b); };
+        addAndMakeVisible (btn);
+    }
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &eqOn, &unmaskOn, &resOn, &unmaskAmt, &resDepth, &resSens, &resLo, &resHi, &autoBtn })
+        addAndMakeVisible (c);
+    autoBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoEq, "Auto EQ: " + proc.getInstanceName()); };
+    selectBand (0);
+}
+
+void EqPage::selectBand (int b)
+{
+    band = b;
+    for (int i = 0; i < bandBtns.size(); ++i) bandBtns[i]->setToggleState (i == b, juce::dontSendNotification);
+    auto id = [b] (const char* w) { return EqModule::bandId (b, w); };
+    bOn = std::make_unique<Toggle> (proc.apvts, id ("on"), "BANDA " + juce::String (b + 1));
+    bDyn = std::make_unique<Toggle> (proc.apvts, id ("dyn"), "DINAMICA");
+    bFreq = std::make_unique<Knob> (proc.apvts, id ("freq"), "FREC", hz());
+    bGain = std::make_unique<Knob> (proc.apvts, id ("gain"), "GANANCIA", [] (double v) { return fmtDb (v); });
+    bQ = std::make_unique<Knob> (proc.apvts, id ("q"), "Q", [] (double v) { return juce::String (v, 2); });
+    bThr = std::make_unique<Knob> (proc.apvts, id ("thr"), "UMBRAL", dbf());
+    bShape = std::make_unique<ChoiceBox> (proc.apvts, id ("shape"));
+    bMs = std::make_unique<ChoiceBox> (proc.apvts, id ("ms"));
+    for (juce::Component* c : std::initializer_list<juce::Component*> { bOn.get(), bDyn.get(), bFreq.get(), bGain.get(), bQ.get(), bThr.get(), bShape.get(), bMs.get() })
+        addAndMakeVisible (c);
+    resized();
+    handles.repaint();
+}
+
+void EqPage::refresh()
+{
+    spectrum.repaint();
+    handles.repaint();
+    repaint (unmaskArea);
+}
+
+void EqPage::resized()
+{
+    auto r = getLocalBounds().reduced (12);
+    auto top = r.removeFromTop (22);
+    autoBtn.setBounds (top.removeFromRight (90));
+    top.removeFromRight (8);
+    eqOn.setBounds (top.removeFromRight (70));
+    r.removeFromTop (6);
+    auto spec = r.removeFromTop (r.getHeight() - 160);
+    spectrum.setBounds (spec);
+    handles.setBounds (spec);
+    r.removeFromTop (8);
+
+    bandArea = r.removeFromLeft (r.getWidth() - 330);
+    {
+        auto a = bandArea;
+        auto row = a.removeFromTop (26);
+        for (auto* b : bandBtns) { b->setBounds (row.removeFromLeft (30)); row.removeFromLeft (4); }
+        row.removeFromLeft (8);
+        if (bOn) bOn->setBounds (row.removeFromLeft (90));
+        row.removeFromLeft (6);
+        if (bShape) bShape->setBounds (row.removeFromLeft (110));
+        row.removeFromLeft (6);
+        if (bMs) bMs->setBounds (row.removeFromLeft (80));
+        row.removeFromLeft (6);
+        if (bDyn) bDyn->setBounds (row.removeFromLeft (90));
+        a.removeFromTop (6);
+        if (bFreq) KnobRow::layout (a, { bFreq.get(), bGain.get(), bQ.get(), bThr.get() }, 76);
+    }
+    r.removeFromLeft (12);
+    unmaskArea = r.removeFromTop (78);
+    {
+        auto a = unmaskArea;
+        unmaskOn.setBounds (a.removeFromLeft (120).removeFromTop (26));
+        unmaskAmt.setBounds (a.removeFromLeft (70));
+    }
+    resArea = r;
+    {
+        auto a = resArea;
+        a.removeFromTop (4);
+        resOn.setBounds (a.removeFromTop (24).withWidth (120));
+        KnobRow::layout (a, { &resDepth, &resSens, &resLo, &resHi }, 62);
+    }
+}
+
+void EqPage::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds().toFloat(), "EQ - M/S, DINAMICA, ANTI-CHOQUE Y RESONANCIAS");
+    g.setColour (C::textDim);
+    g.setFont (font (10.5f, false));
+    auto info = unmaskArea.withTrimmedLeft (196);
+    juce::String t = "Sin choques";
+    if (proc.getParam ("unmask_on") > 0.5f && proc.eq.unmaskWith >= 0)
+    {
+        const auto other = proc.network->slot (proc.eq.unmaskWith).name;
+        t = "Choca con " + other + "\nen " + fmtHz (proc.eq.unmaskFreq.load()) + "\ncorte ahora " + juce::String (proc.eq.unmaskGainNow(), 1) + " dB";
+    }
+    g.drawFittedText (t, info, juce::Justification::centredLeft, 3);
+}
+
+juce::Point<float> EqPage::Handles::posOf (int b) const
+{
+    const float f = owner.proc.getParam (EqModule::bandId (b, "freq"));
+    const float gdb = owner.proc.getParam (EqModule::bandId (b, "gain"));
+    return { owner.spectrum.xForHz (f), owner.spectrum.yForGain (gdb) };
+}
+
+void EqPage::Handles::paint (juce::Graphics& g)
+{
+    for (int b = 0; b < EqModule::kNumBands; ++b)
+    {
+        const bool on = owner.proc.getParam (EqModule::bandId (b, "on")) > 0.5f;
+        const auto pt = posOf (b);
+        const bool sel = b == owner.band;
+        g.setColour (on ? (sel ? C::accent : C::accent.withAlpha (0.6f)) : C::textDim.withAlpha (0.5f));
+        g.fillEllipse (juce::Rectangle<float> (16.0f, 16.0f).withCentre (pt));
+        g.setColour (C::bg);
+        g.setFont (font (10.0f));
+        g.drawText (juce::String (b + 1), juce::Rectangle<float> (16.0f, 16.0f).withCentre (pt), juce::Justification::centred);
+        if (owner.proc.getParam (EqModule::bandId (b, "dyn")) > 0.5f && on)
+        {
+            g.setColour (C::warn);
+            const float now = owner.proc.eq.bandGainNow (b);
+            g.drawEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre ({ pt.x, owner.spectrum.yForGain (now) }), 1.5f);
+        }
+    }
+    // resonancias: marcas en las frecuencias que se están cortando
+    if (owner.proc.getParam ("res_on") > 0.5f)
+        for (int r = 0; r < EqModule::kNumRes; ++r)
+        {
+            const float gnow = owner.proc.eq.resGainNow (r);
+            if (gnow > -0.2f) continue;
+            const float x = owner.spectrum.xForHz (owner.proc.eq.resFreq[(size_t) r].load());
+            g.setColour (C::danger.withAlpha (0.8f));
+            g.fillRect (x - 1.0f, owner.spectrum.yForGain (0.0f), 2.0f, owner.spectrum.yForGain (gnow) - owner.spectrum.yForGain (0.0f));
+        }
+}
+
+void EqPage::Handles::mouseDown (const juce::MouseEvent& e)
+{
+    dragging = -1;
+    float best = 14.0f;
+    for (int b = 0; b < EqModule::kNumBands; ++b)
+    {
+        const float d = posOf (b).getDistanceFrom (e.position);
+        if (d < best) { best = d; dragging = b; }
+    }
+    if (dragging >= 0)
+    {
+        owner.selectBand (dragging);
+        owner.proc.setParam (EqModule::bandId (dragging, "on"), 1.0f);
+        for (auto* w : { "freq", "gain" }) if (auto* p = owner.proc.apvts.getParameter (EqModule::bandId (dragging, w))) p->beginChangeGesture();
+    }
+}
+
+void EqPage::Handles::mouseDrag (const juce::MouseEvent& e)
+{
+    if (dragging < 0) return;
+    const double f = juce::jlimit (20.0, 20000.0, owner.spectrum.hzForX (e.position.x));
+    const float gdb = juce::jlimit (-18.0f, 18.0f, (0.5f - e.position.y / (float) getHeight()) / 0.45f * 24.0f);
+    if (auto* p = owner.proc.apvts.getParameter (EqModule::bandId (dragging, "freq"))) p->setValueNotifyingHost (p->convertTo0to1 ((float) f));
+    if (auto* p = owner.proc.apvts.getParameter (EqModule::bandId (dragging, "gain"))) p->setValueNotifyingHost (p->convertTo0to1 (gdb));
+    repaint();
+}
+
+void EqPage::Handles::mouseUp (const juce::MouseEvent&)
+{
+    if (dragging >= 0)
+        for (auto* w : { "freq", "gain" }) if (auto* p = owner.proc.apvts.getParameter (EqModule::bandId (dragging, w))) p->endChangeGesture();
+    dragging = -1;
+}
+
+void EqPage::Handles::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w)
+{
+    if (auto* p = owner.proc.apvts.getParameter (EqModule::bandId (owner.band, "q")))
+    {
+        const float q = owner.proc.getParam (EqModule::bandId (owner.band, "q")) * (w.deltaY > 0 ? 1.1f : 0.9f);
+        p->setValueNotifyingHost (p->convertTo0to1 (juce::jlimit (0.3f, 10.0f, q)));
+    }
+}
 } // namespace satelite::ui

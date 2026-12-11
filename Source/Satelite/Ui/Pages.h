@@ -61,4 +61,42 @@ private:
     juce::TextButton autoBtn { "AUTO" };
     juce::Rectangle<int> filtArea, gateArea;
 };
+//==============================================================================
+// EQ: 4 bandas (M/S, dinámicas), anti-choque entre instancias y supresor de resonancias.
+class EqPage : public Page
+{
+public:
+    explicit EqPage (SateliteProcessor& p);
+    void refresh() override;
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void selectBand (int b);
+
+private:
+    struct Handles : public juce::Component
+    {
+        explicit Handles (EqPage& o) : owner (o) {}
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+        juce::Point<float> posOf (int b) const;
+        EqPage& owner;
+        int dragging = -1;
+    };
+
+    SateliteProcessor& proc;
+    SpectrumView spectrum;
+    Handles handles { *this };
+    Toggle eqOn, unmaskOn, resOn;
+    juce::OwnedArray<juce::TextButton> bandBtns;
+    int band = 0;
+    std::unique_ptr<Toggle> bOn, bDyn;
+    std::unique_ptr<Knob> bFreq, bGain, bQ, bThr;
+    std::unique_ptr<ChoiceBox> bShape, bMs;
+    Knob unmaskAmt, resDepth, resSens, resLo, resHi;
+    juce::TextButton autoBtn { "AUTO" };
+    juce::Rectangle<int> bandArea, unmaskArea, resArea;
+};
 } // namespace satelite::ui

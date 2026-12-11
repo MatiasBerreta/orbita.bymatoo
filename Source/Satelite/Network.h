@@ -35,7 +35,8 @@ struct Slot
     std::atomic<float> peakInDb { -100.0f };     // pico máximo de entrada desde el último análisis
     std::atomic<float> meterDb { -100.0f };      // medidor de salida con caída (para las tiras remotas)
     std::atomic<float> activeSeconds { 0.0f };   // segundos con señal desde el último análisis
-    std::array<std::atomic<float>, kBands> spectrum {};   // dB por banda (promedio, salida)
+    std::array<std::atomic<float>, kBands> spectrum {};       // dB por banda, promedio largo (salida estimada)
+    std::array<std::atomic<float>, kBands> liveSpectrum {};   // dB por banda, en vivo (~300 ms)
     std::atomic<double> lastAudioMs { 0.0 };     // último bloque de audio procesado
 
     // parámetros publicados
@@ -77,6 +78,7 @@ public:
                 s.activeSeconds = 0.0f; s.faderDb = 0.0f; s.trimDb = 0.0f; s.muted = false;
                 { std::lock_guard<std::mutex> cl (s.cmdMutex); s.cmds.clear(); s.numCmds = 0; }
                 for (auto& b : s.spectrum) b.store (-100.0f);
+                for (auto& b : s.liveSpectrum) b.store (-100.0f);
                 s.lastAudioMs = 0.0;
                 s.used.store (true);
                 return i;

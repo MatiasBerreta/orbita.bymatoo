@@ -9,6 +9,7 @@
 #include "Balance.h"
 #include "Modules/ModuleBase.h"
 #include "Modules/CleanModule.h"
+#include "Modules/EqModule.h"
 
 //==============================================================================
 class SateliteProcessor : public juce::AudioProcessor, private juce::Timer
@@ -68,7 +69,7 @@ public:
     void setMuteOf (int slot, bool m)    { setParamOf (slot, "mute", m ? 1.0f : 0.0f); }
 
     // Automático
-    enum AutoModule { kAutoClean = 1 << 0, kAutoAll = 0xffff };
+    enum AutoModule { kAutoClean = 1 << 0, kAutoEq = 1 << 1, kAutoAll = 0xffff };
     void startAnalyze();                                   // todas las instancias: medir y ajustar todo
     void balanceNow();                                     // balance con lo medido hasta ahora
     void runAuto (int modules, const juce::String& label, juce::uint32 group = 0);   // esta instancia
@@ -95,9 +96,10 @@ public:
 
     // Módulos
     satelite::CleanModule clean;
+    satelite::EqModule eq;
 
     // Respuesta total de la cadena (para dibujar y estimar el espectro de salida)
-    double chainMagnitude (double hz) const { return clean.magnitude (hz); }
+    double chainMagnitude (double hz) const { return clean.magnitude (hz) * eq.magnitude (hz); }
 
     void tick();   // trabajo del hilo de mensajes (lo llama el timer; público para los tests)
 

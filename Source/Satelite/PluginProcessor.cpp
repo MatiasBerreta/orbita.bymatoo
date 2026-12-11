@@ -27,6 +27,7 @@ SateliteProcessor::SateliteProcessor()
     mute.attach (apvts, "mute");
     strength.attach (apvts, "bal_strength");
     clean.attach (apvts);
+    eq.attach (apvts);
 
     apvts.state.setProperty ("name", "SATELITE", nullptr);
     slotIndex = network->claim();
@@ -68,6 +69,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SateliteProcessor::createLay
                                                   AudioParameterFloatAttributes().withLabel ("%").withStringFromValueFunction (
                                                       [] (float v, int) { return String (juce::roundToInt (v)) + " %"; })));
     CleanModule::addParams (l);
+    EqModule::addParams (l);
     return l;
 }
 
@@ -92,6 +94,7 @@ void SateliteProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     outLoudness.prepare (sr);
     analyzer.prepare (sr);
     clean.prepare (sr, samplesPerBlock);
+    eq.prepare (sr, samplesPerBlock);
     inGain.reset (sr, 0.02);
     outGain.reset (sr, 0.02);
     inGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (trim()) * (pol.on() ? -1.0f : 1.0f));
@@ -171,6 +174,9 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     // ---- 2 LIMPIEZA
     clean.process (x, numCh, n);
+
+    // ---- 3 EQ (M/S, dinámica, anti-choque, resonancias)
+    eq.process (x, numCh, n);
 
     // ---- FADER + mute
     outGain.setTargetValue (faderToGain (fader()) * (mute.on() ? 0.0f : 1.0f));
@@ -284,14 +290,17 @@ void SateliteProcessor::publish()
     s.muted = mute.on();
 
     // espectro de salida estimado: entrada (después del trim) + respuesta de la cadena + fader
-    if (++publishCounter % 4 == 0 && analyzer.numFrames() > 0)
+    if (analyzer.numFrames() > 0)
     {
-        analyzer.fillBands (s.spectrum);
+        const bool full = ++publishCounter % 4 == 0;
+        if (full) analyzer.fillBands (s.spectrum, true);
+        analyzer.fillBands (s.liveSpectrum, false);
         const float fd = mute.on() ? -100.0f : fader();
         for (int k = 0; k < kBands; ++k)
         {
-            const double m = chainMagnitude (bandCentreHz (k));
-            s.spectrum[(size_t) k].store (s.spectrum[(size_t) k].load() + (float) (20.0 * std::log10 (juce::jmax (1.0e-6, m))) + fd);
+            const float m = (float) (20.0 * std::log10 (juce::jmax (1.0e-6, chainMagnitude (bandCentreHz (k))))) + fd;
+            if (full) s.spectrum[(size_t) k].store (s.spectrum[(size_t) k].load() + m);
+            s.liveSpectrum[(size_t) k].store (s.liveSpectrum[(size_t) k].load() + m);
         }
     }
 }
@@ -317,6 +326,8 @@ void SateliteProcessor::runAuto (int modules, const juce::String& label, juce::u
     Changes all;
     if (modules & kAutoClean)
         for (auto& c : CleanModule::autoSettings (ctx)) all.push_back (c);
+    if (modules & kAutoEq)
+        for (auto& c : EqModule::autoSettings (ctx)) all.push_back (c);
 
     if (all.empty()) return;
     Snapshot snap { label, group, {} };
@@ -351,6 +362,8 @@ void SateliteProcessor::tick()
 
     analyzer.update();
     applyCommands();
+    eq.updateUnmask (*network, slotIndex, getType(), analyzer);
+    eq.updateResonances (analyzer);
 
     // análisis global pedido por alguna instancia
     const auto serial = network->analyzeSerial.load();

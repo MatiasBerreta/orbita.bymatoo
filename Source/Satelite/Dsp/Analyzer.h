@@ -117,12 +117,12 @@ public:
     }
 
     // 32 bandas para la Red
-    void fillBands (std::array<std::atomic<float>, satelite::kBands>& out) const
+    void fillBands (std::array<std::atomic<float>, satelite::kBands>& out, bool longTerm = true) const
     {
         for (int k = 0; k < satelite::kBands; ++k)
         {
             const double c = satelite::bandCentreHz (k), lo = c / 1.122, hi = c * 1.122;
-            out[(size_t) k].store (bandDb (lo, hi));
+            out[(size_t) k].store (bandDb (lo, hi, longTerm));
         }
     }
 

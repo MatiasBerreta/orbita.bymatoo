@@ -67,6 +67,25 @@ inline int guessType (const juce::String& trackName, int fallback = kOtro)
     return fallback;
 }
 
+// Prioridad en la mezcla (más alto = manda). El anti-choque corta al de menor prioridad.
+inline int priorityOf (int type)
+{
+    switch (type)
+    {
+        case kKick: case kDrumsKick: return 10;
+        case kBajo:      return 9;
+        case kVoz:       return 8;
+        case kLead:      return 7;
+        case kClapSnare: return 6;
+        case kDrums:     return 5;
+        case kSynth:     return 4;
+        case kHatPerc:   return 3;
+        case kPad:       return 2;
+        case kFx:        return 1;
+        default:         return 0;
+    }
+}
+
 inline int defaultGroupFor (int type)
 {
     switch (type)
