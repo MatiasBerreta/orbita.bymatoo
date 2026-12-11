@@ -28,6 +28,10 @@ int main()
     proc->setPlayConfigDetails (2, 2, sr, block);
     proc->prepareToPlay (sr, block);
 
+    // empuje de +10 dB contra el limitador (techo -1 dBTP)
+    if (auto* d = proc->apvts.getParameter ("drive"))
+        d->setValueNotifyingHost (d->convertTo0to1 (10.0f));
+
     std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditor());
     pump (200);
     snap (*ed, "ui_empty.png");
@@ -84,6 +88,14 @@ int main()
                  proc->loudness.integrated.load(), proc->loudness.shortTerm.load(), proc->loudness.lra.load(),
                  proc->truePeak.truePeakDb(), proc->correlation.value.load());
     snap (*ed, "ui_playing.png");
+
+    const float tp = proc->truePeak.truePeakDb();
+    std::printf ("latencia %d muestras, true peak de salida %.2f dBTP (techo -1.0)\n", proc->getLatencySamples(), tp);
+    if (tp > -0.9f)
+    {
+        std::printf ("FALLA: el true peak supera el techo\n");
+        return 1;
+    }
 
     ed.reset();
     proc->releaseResources();

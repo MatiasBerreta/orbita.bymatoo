@@ -6,6 +6,7 @@
 #include "../Source/Common/LoudnessMeter.h"
 #include "../Source/Common/PeakMeters.h"
 #include "../Source/Common/InputStage.h"
+#include "../Source/Common/Limiter.h"
 
 namespace
 {
@@ -176,6 +177,54 @@ int main()
         check ("ganancia -6 dB (R)", rmsDb (r, r.size() / 2) - ref10, -6.0, 0.1);
         const size_t mid = l.size() / 2 + 3;
         check ("polaridad R invertida", (l[mid] * r[mid] < 0.0f) ? 1.0 : 0.0, 1.0, 0.0);
+    }
+
+    // ===== Limitador =====
+    {
+        std::printf ("\n=== Limitador lookahead ===\n");
+        const double sr = 192000.0;
+        orbita::LookaheadLimiter lim;
+        lim.prepare (sr, 288, 2048);
+        lim.setParams (0.5f, 50.0f);
+
+        const int n = (int) sr;
+        std::vector<float> l ((size_t) n), r ((size_t) n);
+        unsigned seed = 1;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return (float) (seed >> 8) / 16777216.0f; };
+        for (int i = 0; i < n; ++i)
+        {
+            // seno fuerte + impulsos aleatorios de hasta +12 dB sobre el techo
+            float v = (float) (1.2 * std::sin (2.0 * pi * 60.0 * i / sr));
+            if (rnd() < 0.0005f) v += (rnd() * 2.0f - 1.0f) * 2.0f;
+            l[(size_t) i] = v;
+            r[(size_t) i] = v * 0.8f;
+        }
+        const std::vector<float> orig = l;
+        float maxOut = 0.0f, maxGr = 0.0f;
+        for (int done = 0; done < n; done += 1024)
+        {
+            const int len = std::min (1024, n - done);
+            maxGr = std::max (maxGr, lim.process (l.data() + done, r.data() + done, len, true));
+        }
+        for (int i = 0; i < n; ++i) maxOut = std::max ({ maxOut, std::fabs (l[(size_t) i]), std::fabs (r[(size_t) i]) });
+        check ("limitador: pico de salida <= techo 0.5", maxOut <= 0.5f + 1e-6f ? 1.0 : 0.0, 1.0, 0.0);
+        check ("limitador: latencia (muestras)", lim.getLatency(), 288.0, 0.0);
+        check ("limitador: reduccion maxima > 6 dB", maxGr > 6.0f ? 1.0 : 0.0, 1.0, 0.0);
+
+        // señal por debajo del techo: sale idéntica (retrasada)
+        orbita::LookaheadLimiter lim2;
+        lim2.prepare (sr, 288, 2048);
+        lim2.setParams (0.5f, 50.0f);
+        std::vector<float> q ((size_t) 4096);
+        for (int i = 0; i < 4096; ++i) q[(size_t) i] = (float) (0.3 * std::sin (2.0 * pi * 1000.0 * i / sr));
+        const std::vector<float> qo = q;
+        lim2.process (q.data(), q.data(), 4096, true);
+        double err = 0.0;
+        for (int i = 288; i < 4096; ++i) err = std::max (err, (double) std::fabs (q[(size_t) i] - qo[(size_t) (i - 288)]));
+        check ("limitador: transparente bajo el techo", err, 0.0, 1e-6);
+
+        check ("clipper soft: 0.3 intacto", orbita::Clipper::soft (0.3f, 1.0f), 0.3, 1e-6);
+        check ("clipper soft: 5.0 -> < umbral", orbita::Clipper::soft (5.0f, 1.0f) <= 1.0f ? 1.0 : 0.0, 1.0, 0.0);
     }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;

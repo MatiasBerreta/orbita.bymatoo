@@ -1,10 +1,12 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 #include <array>
 #include "../Common/LoudnessMeter.h"
 #include "../Common/PeakMeters.h"
 #include "../Common/InputStage.h"
+#include "../Common/Limiter.h"
 
 namespace apogeo
 {
@@ -78,6 +80,12 @@ public:
     std::atomic<double> currentSampleRate { 48000.0 };
     std::atomic<double> hostBpm { 0.0 };
 
+    // Limitador (se lee desde la interfaz)
+    std::atomic<float> grForUi { 0.0f };       // reducción máxima desde la última lectura de la UI (dB)
+    std::atomic<float> grRecentDb { 0.0f };    // máximo de los últimos ~3 s (dB)
+    std::atomic<int> latencySamples { 0 };
+    std::atomic<int> loudAutoState { 0 };      // 0 apagado, 1 midiendo, 2 ajustando, 3 en objetivo, 4 frenado para no aplastar
+
     void requestMeterReset() { resetRequested.store (true); }
     float getTargetLufs() const;
     float getCeilingDb() const { return ceilingParam->load(); }
@@ -100,6 +108,21 @@ private:
     bool lastAuto = false;
     double autoSince = 0.0;
     std::atomic<bool> resetRequested { false };
+
+    // Loudness final (clipper + limitador true peak, sobremuestreo x4)
+    void processLoudness (juce::AudioBuffer<float>&, int numCh);
+    void autoLoudnessStep();
+    std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
+    orbita::LookaheadLimiter limiter;
+    int maxBlock = 512, lookaheadBase = 72;
+    double driveGain = 1.0;
+    std::atomic<float> *loudOn = nullptr, *drive = nullptr, *clipOn = nullptr, *clipMode = nullptr, *clipThr = nullptr,
+                       *release = nullptr, *loudAuto = nullptr;
+    std::atomic<float> grForTimer { 0.0f };
+    std::atomic<bool> outResetRequested { false };
+    bool lastLoudAuto = false;
+    double loudAutoSince = 0.0, lastLoudAdjust = 0.0;
+    float loudMaxShortTerm = -100.0f, grHoldTimer = 0.0f;
 
     juce::AbstractFifo scopeFifo { apogeo::kScopeFifoSize };
     std::vector<float> scopeL, scopeR;

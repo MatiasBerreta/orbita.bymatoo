@@ -18,6 +18,13 @@ ApogeoProcessor::ApogeoProcessor()
     polL = apvts.getRawParameterValue ("pol_l");
     polR = apvts.getRawParameterValue ("pol_r");
     balance = apvts.getRawParameterValue ("balance");
+    loudOn = apvts.getRawParameterValue ("loud_on");
+    drive = apvts.getRawParameterValue ("drive");
+    clipOn = apvts.getRawParameterValue ("clip_on");
+    clipMode = apvts.getRawParameterValue ("clip_mode");
+    clipThr = apvts.getRawParameterValue ("clip_thr");
+    release = apvts.getRawParameterValue ("release");
+    loudAuto = apvts.getRawParameterValue ("loud_auto");
     scopeL.assign ((size_t) apogeo::kScopeFifoSize, 0.0f);
     scopeR.assign ((size_t) apogeo::kScopeFifoSize, 0.0f);
     startTimerHz (4);
@@ -41,6 +48,8 @@ void ApogeoProcessor::updateInputStage()
 // sin dejar el true peak por encima de -3 dBTP. Límite de seguridad: ±18 dB.
 void ApogeoProcessor::timerCallback()
 {
+    autoLoudnessStep();
+
     const bool autoOn = inAuto->load() > 0.5f;
     if (autoOn && ! lastAuto)
     {
@@ -64,6 +73,137 @@ void ApogeoProcessor::timerCallback()
     if (auto* p = apvts.getParameter ("in_gain"))
         if (std::fabs (p->convertFrom0to1 (p->getValue()) - g) > 0.1f)
             p->setValueNotifyingHost (p->convertTo0to1 (g));
+}
+
+//==============================================================================
+// Loudness final: empuje -> sobremuestreo x4 -> clipper -> limitador con lookahead -> bajada.
+// La latencia es siempre la misma (aunque el limitador esté apagado), así Ableton nunca re-sincroniza.
+void ApogeoProcessor::processLoudness (juce::AudioBuffer<float>& buffer, int numCh)
+{
+    if (oversampler == nullptr)
+        return;
+
+    const int n = buffer.getNumSamples();
+    const bool on = loudOn->load() > 0.5f;
+    const double sr = currentSampleRate.load();
+
+    // empuje (drive) suavizado
+    const double target = on ? juce::Decibels::decibelsToGain ((double) drive->load()) : 1.0;
+    const double coef = 1.0 - std::exp (-1.0 / (0.05 * sr));
+    float* l = buffer.getWritePointer (0);
+    float* r = numCh > 1 ? buffer.getWritePointer (1) : nullptr;
+    double g = driveGain;
+    for (int i = 0; i < n; ++i)
+    {
+        g += coef * (target - g);
+        l[i] = (float) (l[i] * g);
+        if (r != nullptr) r[i] = (float) (r[i] * g);
+    }
+    driveGain = g;
+
+    const float ceilDb = ceilingParam->load();
+    const float ceilOs = juce::Decibels::decibelsToGain (ceilDb - 0.2f);   // margen para el filtro de bajada
+    const float clipT = juce::Decibels::decibelsToGain (ceilDb + clipThr->load());
+    const bool doClip = on && clipOn->load() > 0.5f;
+    const bool softClip = clipMode->load() < 0.5f;
+    limiter.setParams (ceilOs, release->load());
+
+    float gr = 0.0f;
+    for (int start = 0; start < n; start += maxBlock)
+    {
+        const int len = juce::jmin (maxBlock, n - start);
+        juce::dsp::AudioBlock<float> block (buffer.getArrayOfWritePointers(), (size_t) numCh, (size_t) start, (size_t) len);
+        auto up = oversampler->processSamplesUp (block);
+        float* ul = up.getChannelPointer (0);
+        float* ur = numCh > 1 ? up.getChannelPointer (1) : ul;
+        const int un = (int) up.getNumSamples();
+
+        if (doClip)
+            for (float* p : { ul, ur })
+            {
+                for (int i = 0; i < un; ++i)
+                    p[i] = softClip ? orbita::Clipper::soft (p[i], clipT) : orbita::Clipper::hard (p[i], clipT);
+                if (ur == ul) break;
+            }
+
+        gr = juce::jmax (gr, limiter.process (ul, ur, un, on));
+        oversampler->processSamplesDown (block);
+    }
+
+    // seguro final a nivel de muestra
+    if (on)
+    {
+        const float c = juce::Decibels::decibelsToGain (ceilDb);
+        for (int ch = 0; ch < numCh; ++ch)
+            juce::FloatVectorOperations::clip (buffer.getWritePointer (ch), buffer.getReadPointer (ch), -c, c, n);
+    }
+
+    if (gr > grForUi.load()) grForUi.store (gr);
+    if (gr > grForTimer.load()) grForTimer.store (gr);
+}
+
+// AUTO LOUDNESS (hilo de mensajes): sube o baja el empuje para que las partes fuertes (drops)
+// lleguen al objetivo. Si el limitador ya reduce más de 6 dB, deja de subir para no aplastar el kick.
+void ApogeoProcessor::autoLoudnessStep()
+{
+    grHoldTimer = juce::jmax (grForTimer.exchange (0.0f), grHoldTimer - 0.75f);
+    grRecentDb.store (grHoldTimer);
+
+    const bool autoOn = loudAuto->load() > 0.5f && loudOn->load() > 0.5f;
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (! autoOn)
+    {
+        loudAutoState.store (0);
+        lastLoudAuto = false;
+        return;
+    }
+    if (! lastLoudAuto)
+    {
+        lastLoudAuto = true;
+        loudAutoSince = now;
+        loudMaxShortTerm = -100.0f;
+        loudAutoState.store (1);
+    }
+
+    const float st = loudness.shortTerm.load();
+    if (st <= -70.0f || now - loudAutoSince < 3000.0)
+    {
+        loudAutoState.store (1);
+        return;
+    }
+
+    loudMaxShortTerm = juce::jmax (st, loudMaxShortTerm - 0.05f);
+    if (st < loudMaxShortTerm - 4.0f || now - lastLoudAdjust < 750.0)
+        return;   // parte tranquila (intro / break) o esperando que se asiente el último ajuste
+
+    const float err = getTargetLufs() - st;
+    if (std::fabs (err) < 0.3f)
+    {
+        loudAutoState.store (3);
+        return;
+    }
+
+    const float step = juce::jlimit (-1.5f, 1.5f, 0.6f * err);
+    if (step > 0.0f && grHoldTimer > 6.0f)
+    {
+        loudAutoState.store (4);
+        return;
+    }
+
+    if (auto* p = apvts.getParameter ("drive"))
+    {
+        const float cur = p->convertFrom0to1 (p->getValue());
+        const float next = juce::jlimit (0.0f, 18.0f, cur + step);
+        if (std::fabs (next - cur) > 0.05f)
+            p->setValueNotifyingHost (p->convertTo0to1 (next));
+        else if (step > 0.0f)
+        {
+            loudAutoState.store (4);   // llegó al máximo de seguridad (+18 dB)
+            return;
+        }
+    }
+    lastLoudAdjust = now;
+    loudAutoState.store (2);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayout()
@@ -95,6 +235,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "pol_r", 1 }, "Invert R", false));
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "balance", 1 }, "Balance",
         juce::NormalisableRange<float> (-100.0f, 100.0f, 1.0f), 0.0f, juce::AudioParameterFloatAttributes().withLabel ("%")));
+
+    // Loudness final
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "loud_on", 1 }, "Limiter", true));
+    layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "drive", 1 }, "Drive",
+        juce::NormalisableRange<float> (0.0f, 24.0f, 0.1f), 0.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "clip_on", 1 }, "Clipper", true));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "clip_mode", 1 }, "Clip Mode",
+        juce::StringArray { "Suave", "Duro" }, 0));
+    layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "clip_thr", 1 }, "Clip Threshold",
+        juce::NormalisableRange<float> (0.0f, 6.0f, 0.1f), 1.5f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
+    layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "release", 1 }, "Release",
+        juce::NormalisableRange<float> (5.0f, 500.0f, 1.0f, 0.4f), 80.0f, juce::AudioParameterFloatAttributes().withLabel ("ms")));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "loud_auto", 1 }, "Auto Loudness", false));
     return layout;
 }
 
@@ -106,7 +259,7 @@ bool ApogeoProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
     return layouts.getMainInputChannelSet() == out;
 }
 
-void ApogeoProcessor::prepareToPlay (double sampleRate, int)
+void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate.store (sampleRate);
     loudness.prepare (sampleRate);
@@ -121,7 +274,19 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int)
     dcState = {};
     dcCoef = 1.0 - std::exp (-1.0 / (2.0 * sampleRate));   // media móvil de ~2 s
     scopeFifo.reset();
-    setLatencySamples (0);
+    // loudness final: sobremuestreo x4 (FIR de fase lineal) + lookahead de 1,5 ms
+    maxBlock = juce::jmax (32, samplesPerBlock);
+    oversampler = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
+    oversampler->initProcessing ((size_t) maxBlock);
+    lookaheadBase = juce::jmax (1, (int) std::lround (0.0015 * sampleRate));
+    limiter.prepare (sampleRate * 4.0, lookaheadBase * 4, maxBlock * 4);
+    driveGain = juce::Decibels::decibelsToGain ((double) drive->load());
+    grForUi.store (0.0f);
+    grForTimer.store (0.0f);
+
+    const int lat = (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase;
+    latencySamples.store (lat);
+    setLatencySamples (lat);
 }
 
 float ApogeoProcessor::getTargetLufs() const
@@ -178,6 +343,11 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     // 1 · Entrada
     updateInputStage();
     inputStage.process (buffer.getArrayOfWritePointers(), numCh, n);
+
+    // (próximos módulos: EQ, dinámica, saturación, estéreo)
+
+    // 6 · Loudness final
+    processLoudness (buffer, numCh);
 
     // medición de la salida
     loudness.process (chans, numCh, n);

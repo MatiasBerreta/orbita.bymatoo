@@ -4,7 +4,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include "PluginProcessor.h"
 #include "../Common/OrbitaLookAndFeel.h"
-#include "../Common/Widgets.h"
+#include "ModuleViews.h"
 
 namespace apogeo
 {
@@ -83,12 +83,12 @@ private:
     juce::TextButton resetButton { "RESET" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> targetAttach;
 
-    // 1 · Entrada
-    std::unique_ptr<orbita::ui::Knob> gainKnob, subKnob, balanceKnob;
-    std::unique_ptr<orbita::ui::Toggle> autoBtn, dcBtn, subBtn, polLBtn, polRBtn;
-    juce::ComboBox slopeBox;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> slopeAttach;
-    void paintInputPanel (juce::Graphics&);
+    // módulos de la cadena, con pestañas
+    static constexpr int kNumModules = 2;
+    std::array<std::unique_ptr<apogeo::views::ModuleView>, kNumModules> moduleViews;
+    std::array<juce::TextButton, kNumModules> moduleTabs;
+    int currentModule = 1;
+    void showModule (int index);
 
     apogeo::ScopeData scope;
     apogeo::SpectrumView spectrum;
