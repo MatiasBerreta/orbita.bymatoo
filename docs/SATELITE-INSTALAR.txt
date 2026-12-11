@@ -1,0 +1,27 @@
+SATELITE.BYMATOO - Instalacion en Windows (Ableton Live 12)
+============================================================
+
+1. Cerra Ableton.
+2. Copia la carpeta "SATELITE_BYMATOO.vst3" (la carpeta entera) en:
+       C:\Program Files\Common Files\VST3
+3. Abri Ableton > Settings (Ctrl + ,) > Plug-Ins:
+       - Activa "Use VST3 Plug-In System Folders"
+       - Toca "Rescan"
+4. En el Browser: Plug-Ins > VST3 > Matoo > SATELITE.BYMATOO
+
+Uso
+---
+1. Pone SATELITE en cada canal que quieras controlar (kick, bajo, hat, lead...) y/o en cada
+   grupo (drums, bajo, synths, pads/FX, voz). Ponelo AL FINAL de la cadena de cada pista.
+2. Cada instancia toma el nombre y el color de la pista y adivina el tipo (kick, bajo, hat...).
+   Revisa arriba: Nivel (Canal o Bus), Tipo y Grupo (a que bus va ese canal).
+3. Pestaña RED: ves todas las instancias, con medidor y fader. Podes subir o bajar el volumen
+   de cualquier canal desde cualquier instancia (doble clic = 0 dB, M = mute).
+4. ANALIZAR: reproduci la parte mas completa del tema (el drop) unos 10 segundos.
+   Todas las instancias miden a la vez, se ajusta el gain staging de cada una (sin cambiar
+   el nivel que sale) y despues el balance entre canales y buses.
+5. FUERZA: cuanto se acerca el balance al objetivo (70 % = respeta bastante tu mezcla).
+6. DESHACER: vuelve atras el ultimo cambio automatico, en todas las instancias a la vez.
+
+Nota: todas las instancias tienen que estar en el mismo Ableton. Si una instancia no aparece,
+fijate que la pista no este congelada ni desactivada.
