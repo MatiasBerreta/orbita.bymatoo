@@ -296,6 +296,56 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
         juce::NormalisableRange<float> (0.0f, 12.0f, 0.1f), 4.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
     layout.add (std::make_unique<juce::AudioParameterFloat> (ParameterID { "res_thr", 1 }, "Suppressor Threshold",
         juce::NormalisableRange<float> (2.0f, 15.0f, 0.1f), 6.0f, juce::AudioParameterFloatAttributes().withLabel ("dB")));
+
+    // Dinámica: transientes, multibanda (3-5 bandas), de-esser, glue, paralelo
+    auto pct = [] (const char* id, const char* name, float def)
+    {
+        return std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id, 1 }, name,
+            juce::NormalisableRange<float> (-100.0f, 100.0f, 1.0f), def, juce::AudioParameterFloatAttributes().withLabel ("%"));
+    };
+    auto fl = [] (const juce::String& id, const juce::String& name, float lo, float hi, float step, float skew, float def, const char* unit)
+    {
+        return std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id, 1 }, name,
+            juce::NormalisableRange<float> (lo, hi, step, skew), def, juce::AudioParameterFloatAttributes().withLabel (unit));
+    };
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "tr_on", 1 }, "Transient Shaper", false));
+    layout.add (pct ("tr_att", "Transient Attack", 0.0f));
+    layout.add (pct ("tr_sus", "Transient Sustain", 0.0f));
+
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "mb_on", 1 }, "Multiband", false));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "mb_bands", 1 }, "Multiband Bands",
+        juce::StringArray { "3 bandas", "4 bandas", "5 bandas" }, 1));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "mb_ms", 1 }, "Multiband Mode",
+        juce::StringArray { "Stereo", "Mid/Side" }, 0));
+    const float xoDef[] { 120.0f, 500.0f, 2500.0f, 8000.0f };
+    for (int i = 0; i < 4; ++i)
+        layout.add (fl ("xo" + juce::String (i + 1), "Crossover " + juce::String (i + 1), 40.0f, 16000.0f, 1.0f, 0.25f, xoDef[i], "Hz"));
+    for (int b = 0; b < 5; ++b)
+    {
+        const juce::String p = "m" + juce::String (b + 1) + "_", n = "MB " + juce::String (b + 1) + " ";
+        layout.add (fl (p + "thr", n + "Threshold", -60.0f, 0.0f, 0.1f, 1.0f, -18.0f, "dB"));
+        layout.add (fl (p + "ratio", n + "Ratio", 1.0f, 10.0f, 0.01f, 0.5f, 2.0f, ":1"));
+        layout.add (fl (p + "att", n + "Attack", 0.1f, 200.0f, 0.1f, 0.35f, 15.0f, "ms"));
+        layout.add (fl (p + "rel", n + "Release", 10.0f, 2000.0f, 1.0f, 0.35f, 150.0f, "ms"));
+        layout.add (fl (p + "gain", n + "Makeup", -12.0f, 12.0f, 0.1f, 1.0f, 0.0f, "dB"));
+        layout.add (fl (p + "up", n + "Upward", 0.0f, 6.0f, 0.1f, 1.0f, 0.0f, "dB"));
+    }
+
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "ds_on", 1 }, "De-esser", false));
+    layout.add (fl ("ds_freq", "De-esser Freq", 3000.0f, 12000.0f, 1.0f, 0.5f, 6500.0f, "Hz"));
+    layout.add (fl ("ds_thr", "De-esser Threshold", -50.0f, 0.0f, 0.1f, 1.0f, -24.0f, "dB"));
+    layout.add (fl ("ds_range", "De-esser Range", 0.0f, 12.0f, 0.1f, 1.0f, 4.0f, "dB"));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "ds_wide", 1 }, "De-esser Wide", false));
+
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "glue_on", 1 }, "Glue", false));
+    layout.add (fl ("glue_thr", "Glue Threshold", -40.0f, 0.0f, 0.1f, 1.0f, -12.0f, "dB"));
+    layout.add (fl ("glue_ratio", "Glue Ratio", 1.0f, 10.0f, 0.01f, 0.5f, 2.0f, ":1"));
+    layout.add (fl ("glue_att", "Glue Attack", 0.1f, 100.0f, 0.1f, 0.35f, 30.0f, "ms"));
+    layout.add (fl ("glue_rel", "Glue Release", 50.0f, 1500.0f, 1.0f, 0.4f, 300.0f, "ms"));
+    layout.add (fl ("glue_gain", "Glue Makeup", -6.0f, 12.0f, 0.1f, 1.0f, 0.0f, "dB"));
+
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "anti_pump", 1 }, "Anti Pumping", true));
+    layout.add (fl ("dyn_mix", "Dynamics Mix", 0.0f, 100.0f, 1.0f, 1.0f, 100.0f, "%"));
     return layout;
 }
 
@@ -333,6 +383,7 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     // EQ + supresor
     eq.prepare (sampleRate);
     suppressor.prepare (sampleRate);
+    dynamics.prepare (sampleRate);
     firSize = sampleRate <= 50000.0 ? 8192 : (sampleRate <= 100000.0 ? 16384 : 32768);
     linearFir.prepare ({ sampleRate, (juce::uint32) maxBlock, 2 });
     linearFir.reset();
@@ -407,7 +458,15 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
     // EQ (correctiva / tonal / dinámica, M/S) + supresor de resonancias
     processEq (buffer, numCh);
 
-    // (próximos módulos: dinámica, saturación, estéreo)
+    // Dinámica
+    {
+        orbita::DynamicsSettings ds;
+        readDynamics (ds);
+        dynamics.setSettings (ds);
+        dynamics.process (buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : buffer.getWritePointer (0), n);
+    }
+
+    // (próximos módulos: saturación, estéreo)
 
     // 6 · Loudness final
     processLoudness (buffer, numCh);
@@ -480,9 +539,50 @@ void ApogeoProcessor::readBands (std::array<orbita::BandSettings, orbita::EqEngi
     }
 }
 
+void ApogeoProcessor::readDynamics (orbita::DynamicsSettings& s) const
+{
+    auto v = [this] (const juce::String& id) { return apvts.getRawParameterValue (id)->load(); };
+    s.transOn = v ("tr_on") > 0.5f;
+    s.transAttack = v ("tr_att") / 100.0f;
+    s.transSustain = v ("tr_sus") / 100.0f;
+    s.mbOn = v ("mb_on") > 0.5f;
+    s.numBands = 3 + juce::jlimit (0, 2, (int) std::lround (v ("mb_bands")));
+    s.midSide = v ("mb_ms") > 0.5f;
+    float prev = 30.0f;
+    for (int i = 0; i < 4; ++i)
+    {
+        prev = juce::jmax (v ("xo" + juce::String (i + 1)), prev * 1.25f);   // siempre crecientes
+        s.crossovers[(size_t) i] = juce::jmin (prev, 18000.0f);
+    }
+    for (int b = 0; b < 5; ++b)
+    {
+        const juce::String p = "m" + juce::String (b + 1) + "_";
+        auto& c = s.bands[(size_t) b];
+        c.threshold = v (p + "thr");
+        c.ratio = v (p + "ratio");
+        c.attackMs = v (p + "att");
+        c.releaseMs = v (p + "rel");
+        c.makeupDb = v (p + "gain");
+        c.upwardDb = v (p + "up");
+    }
+    s.deessOn = v ("ds_on") > 0.5f;
+    s.deessFreq = v ("ds_freq");
+    s.deessThr = v ("ds_thr");
+    s.deessRange = v ("ds_range");
+    s.deessWide = v ("ds_wide") > 0.5f;
+    s.glueOn = v ("glue_on") > 0.5f;
+    s.glue.threshold = v ("glue_thr");
+    s.glue.ratio = v ("glue_ratio");
+    s.glue.attackMs = v ("glue_att");
+    s.glue.releaseMs = v ("glue_rel");
+    s.glue.makeupDb = v ("glue_gain");
+    s.antiPump = v ("anti_pump") > 0.5f;
+    s.mix = v ("dyn_mix") / 100.0f;
+}
+
 int ApogeoProcessor::computeLatency() const
 {
-    int lat = suppressor.getLatency();
+    int lat = suppressor.getLatency() + dynamics.getLatency();
     if (oversampler != nullptr)
         lat += (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase + tpStage.getLatency();
     if (linearActive.load())

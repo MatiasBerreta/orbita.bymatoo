@@ -9,6 +9,7 @@
 #include "../Common/Limiter.h"
 #include "../Common/EqEngine.h"
 #include "../Common/ResonanceSuppressor.h"
+#include "../Common/Dynamics.h"
 
 namespace apogeo
 {
@@ -89,6 +90,8 @@ public:
     // EQ y supresor (se leen desde la interfaz)
     orbita::EqEngine eq;
     orbita::ResonanceSuppressor suppressor;
+    orbita::DynamicsEngine dynamics;
+    void readDynamics (orbita::DynamicsSettings& out) const;
     void readBands (std::array<orbita::BandSettings, orbita::EqEngine::kBands>& out) const;
     static juce::String bandParam (int band, const char* name) { return "b" + juce::String (band + 1) + "_" + name; }
     std::atomic<int> latencySamples { 0 };

@@ -375,8 +375,9 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     moduleViews[0] = std::make_unique<apogeo::views::InputView> (proc);
     moduleViews[1] = std::make_unique<apogeo::views::EqView> (proc);
     moduleViews[2] = std::make_unique<apogeo::views::SuppressorView> (proc);
-    moduleViews[3] = std::make_unique<apogeo::views::LoudnessView> (proc);
-    const char* tabNames[] { "ENTRADA", "EQ", "SUPRESOR", "LOUDNESS FINAL" };
+    moduleViews[3] = std::make_unique<apogeo::views::DynamicsView> (proc);
+    moduleViews[4] = std::make_unique<apogeo::views::LoudnessView> (proc);
+    const char* tabNames[] { "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "LOUDNESS FINAL" };
 
     // EQ: puntos arrastrables sobre el espectro, sincronizados con la pestaña EQ
     auto* eqView = static_cast<apogeo::views::EqView*> (moduleViews[1].get());
@@ -429,7 +430,7 @@ void ApogeoEditor::resized()
     resetButton.setBounds (1114, 18, 70, 28);
     for (int i = 0; i < kNumModules; ++i)
     {
-        moduleTabs[(size_t) i].setBounds (kInputPanel.getX() + 14 + i * 186, kInputPanel.getY() + 8, 176, 24);
+        moduleTabs[(size_t) i].setBounds (kInputPanel.getX() + 14 + i * (1140 / kNumModules), kInputPanel.getY() + 8, 1140 / kNumModules - 8, 24);
         moduleViews[(size_t) i]->setBounds (kInputPanel.getX(), kInputPanel.getY() + 36, kInputPanel.getWidth(), 92);
     }
     spectrum.setBounds (kSpecPanel.reduced (14).withTrimmedTop (22));
@@ -569,7 +570,7 @@ void ApogeoEditor::paint (juce::Graphics& g)
     g.drawText (".BYMATOO", juce::Rectangle<int> (236, 22, 100, 18), juce::Justification::centredLeft);
     g.setColour (Colours::textDim);
     g.setFont (font (10.0f, true, 0.14f));
-    g.drawText (utf ("\xc3\x93RBITA \xc2\xb7 MASTERING \xc2\xb7 M\xc3\x93" "DULOS 1-3: MEDICI\xc3\x93N, ENTRADA Y LOUDNESS FINAL"),
+    g.drawText (utf ("\xc3\x93RBITA \xc2\xb7 MASTERING \xc2\xb7 M\xc3\x93" "DULOS 1-5: MEDICI\xc3\x93N, ENTRADA, EQ, DIN\xc3\x81MICA Y LOUDNESS"),
                 juce::Rectangle<int> (73, 44, 420, 14), juce::Justification::centredLeft);
     g.drawText ("OBJETIVO", juce::Rectangle<int> (760, 18, 82, 28), juce::Justification::centredRight);
 

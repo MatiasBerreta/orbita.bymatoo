@@ -9,6 +9,7 @@
 #include "../Source/Common/Limiter.h"
 #include "../Source/Common/EqEngine.h"
 #include "../Source/Common/ResonanceSuppressor.h"
+#include "../Source/Common/Dynamics.h"
 
 namespace
 {
@@ -359,6 +360,76 @@ int main()
         double eo = 0.0, ei = 0.0;
         for (int i = n / 2; i < n - lat; ++i) { eo += (double) o[(size_t) (i + lat)] * o[(size_t) (i + lat)]; ei += (double) in[(size_t) i] * in[(size_t) i]; }
         check ("ruido sin resonancias: nivel casi igual (dB)", 10.0 * std::log10 (eo / ei), 0.0, 1.0);
+    }
+
+    // ===== Dinámica =====
+    {
+        std::printf ("\n=== Dinamica ===\n");
+        const double sr = 48000.0;
+        // corre el motor con un seno (o ruido) y devuelve la ganancia (dB) en régimen, comparando con el dry retrasado
+        auto runDyn = [&] (const orbita::DynamicsSettings& s, double hz, double peakDb, double& errOut)
+        {
+            orbita::DynamicsEngine e; e.prepare (sr); e.setSettings (s);
+            const int n = 4 * (int) sr, lat = e.getLatency();
+            std::vector<float> l ((size_t) n), r ((size_t) n);
+            const double a = orbita::dbToGain (peakDb);
+            for (int i = 0; i < n; ++i) l[(size_t) i] = r[(size_t) i] = (float) (a * std::sin (2.0 * pi * hz * i / sr));
+            const std::vector<float> in = l;
+            for (int done = 0; done < n; done += 512) e.process (l.data() + done, r.data() + done, std::min (512, n - done));
+            double eo = 0.0, ei = 0.0, err = 0.0;
+            for (int i = n / 2; i < n; ++i)
+            {
+                eo += (double) l[(size_t) i] * l[(size_t) i];
+                ei += (double) in[(size_t) (i - lat)] * in[(size_t) (i - lat)];
+                err = std::max (err, (double) std::fabs (l[(size_t) i] - in[(size_t) (i - lat)]));
+            }
+            errOut = err;
+            return 10.0 * std::log10 (eo / ei);
+        };
+        double err = 0.0;
+        orbita::DynamicsSettings s;
+        s.numBands = 5;
+        runDyn (s, 1000.0, -10.0, err);
+        check ("multibanda apagada: reconstruccion exacta", err, 0.0, 2.0e-4);
+        runDyn (s, 90.0, -10.0, err);
+        check ("crossover: reconstruccion en 90 Hz (cerca del corte)", err, 0.0, 2.0e-4);
+
+        s = {}; s.glueOn = true; s.glue.threshold = -20.0f; s.glue.ratio = 4.0f; s.glue.attackMs = 5.0f; s.glue.releaseMs = 100.0f;
+        check ("glue 4:1, umbral -20, seno -10 dBFS -> -7.5 dB", runDyn (s, 1000.0, -10.0, err), -7.5, 0.4);
+
+        s = {}; s.mbOn = true; s.numBands = 3;
+        for (auto& b : s.bands) { b.threshold = -20.0f; b.ratio = 1.0f; b.upwardDb = 6.0f; }
+        check ("upward: seno -40 dBFS realzado +4 dB", runDyn (s, 1000.0, -40.0, err), 4.0, 0.4);
+        check ("upward: seno -10 dBFS sin cambios", runDyn (s, 1000.0, -10.0, err), 0.0, 0.2);
+
+        s = {}; s.mbOn = true; s.numBands = 3;
+        for (auto& b : s.bands) { b.threshold = -20.0f; b.ratio = 2.0f; }
+        s.bands[2].ratio = 1.0f;   // la banda de agudos no comprime
+        check ("multibanda: comprime solo la banda del seno (200 Hz)", runDyn (s, 200.0, -10.0, err), -5.0, 0.5);
+        check ("multibanda: banda sin compresion (6 kHz) intacta", runDyn (s, 6000.0, -10.0, err), 0.0, 0.2);
+
+        s = {}; s.mix = 0.0f; s.glueOn = true; s.glue.threshold = -40.0f; s.glue.ratio = 10.0f;
+        runDyn (s, 1000.0, -10.0, err);
+        check ("paralelo 0 %: sale el dry alineado", err, 0.0, 1.0e-6);
+
+        s = {}; s.deessOn = true; s.deessFreq = 7000.0f; s.deessThr = -30.0f; s.deessRange = 6.0f;
+        check ("de-esser: 7 kHz fuerte recortado -6 dB", runDyn (s, 7000.0, -10.0, err), -6.0, 0.6);
+        check ("de-esser: 200 Hz intacto", runDyn (s, 200.0, -10.0, err), 0.0, 0.2);
+
+        s = {}; s.transOn = true; s.transAttack = 1.0f; s.transSustain = 0.0f;
+        check ("transientes: seno estable sin cambios", runDyn (s, 1000.0, -10.0, err), 0.0, 0.3);
+        {
+            // ráfagas: el ataque realza el comienzo de cada golpe
+            orbita::TransientShaper ts; ts.prepare (sr);
+            float maxG = 0.0f;
+            for (int i = 0; i < (int) sr; ++i)
+            {
+                const double t = std::fmod (i / sr, 0.25);
+                const float v = (float) (t < 0.1 ? 0.5 * std::sin (2.0 * pi * 200.0 * i / sr) : 0.0);
+                maxG = std::max (maxG, ts.tick (v, v, 1.0f, 0.0f));
+            }
+            check ("transientes: realce de ataque > 3 dB", 20.0 * std::log10 (maxG) > 3.0 ? 1.0 : 0.0, 1.0, 0.0);
+        }
     }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;

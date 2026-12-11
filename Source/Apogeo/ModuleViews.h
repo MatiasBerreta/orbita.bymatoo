@@ -369,4 +369,159 @@ private:
     std::unique_ptr<Toggle> onBtn;
     std::unique_ptr<Knob> depth, thr;
 };
+
+//==============================================================================
+class DynamicsView : public ModuleView
+{
+public:
+    explicit DynamicsView (ApogeoProcessor& p) : proc (p)
+    {
+        const char* names[] { "MULTIBANDA", "GLUE", "TRANSIENTES", "DE-ESSER" };
+        for (int i = 0; i < 4; ++i)
+        {
+            auto& b = sectionBtns[(size_t) i];
+            b.setButtonText (names[i]);
+            b.setClickingTogglesState (true);
+            b.setRadioGroupId (4401);
+            b.setBounds (292 + (i % 2) * 94, 12 + (i / 2) * 40, 90, 28);
+            b.onClick = [this, i] { if (sectionBtns[(size_t) i].getToggleState() && section != i) { section = i; build(); } };
+            addAndMakeVisible (b);
+        }
+        for (int i = 0; i < 5; ++i)
+        {
+            auto& b = bandBtns[(size_t) i];
+            b.setButtonText (juce::String (i + 1));
+            b.setClickingTogglesState (true);
+            b.setRadioGroupId (4402);
+            b.setBounds (596 + i * 34, 12, 30, 28);
+            b.onClick = [this, i] { if (bandBtns[(size_t) i].getToggleState() && band != i) { band = i; build(); } };
+            addChildComponent (b);
+        }
+        sectionBtns[0].setToggleState (true, juce::dontSendNotification);
+        bandBtns[0].setToggleState (true, juce::dontSendNotification);
+        build();
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto& d = proc.dynamics;
+        auto v = [this] (const char* id) { return proc.apvts.getRawParameterValue (id)->load() > 0.5f; };
+        auto gr = [] (float x) { return x > 0.05f ? "-" + juce::String (x, 1) + " dB" : juce::String ("0.0 dB"); };
+        float mb = 0.0f;
+        for (auto& x : d.bandGr) mb = juce::jmax (mb, x.load());
+        const float pump = d.pumpDb.load();
+        Readout r { g };
+        r.line ("MULTIBANDA", v ("mb_on") ? gr (mb) : juce::String ("apagada"), v ("mb_on") ? Colours::text : Colours::textDim);
+        r.line ("GLUE", v ("glue_on") ? gr (d.glueGr.load()) : juce::String ("apagado"), v ("glue_on") ? Colours::text : Colours::textDim);
+        r.line ("DE-ESSER", v ("ds_on") ? gr (d.deessCut.load()) : juce::String ("apagado"), v ("ds_on") ? Colours::text : Colours::textDim);
+        r.line ("BOMBEO", pump > 2.0f ? juce::String (pump, 1) + utf (" dB \xc2\xb7 corrigiendo") : juce::String ("no"),
+                pump > 2.0f ? Colours::warn : Colours::good);
+
+        if (section == 0)   // reducción por banda
+        {
+            const int nb = 3 + juce::jlimit (0, 2, (int) std::lround (proc.apvts.getRawParameterValue ("mb_bands")->load()));
+            for (int b = 0; b < 5; ++b)
+            {
+                auto bar = juce::Rectangle<float> (596.0f + b * 34.0f, 42.0f, 30.0f, 4.0f);
+                g.setColour (Colours::panelHi);
+                g.fillRect (bar);
+                if (b < nb)
+                {
+                    g.setColour (Colours::accent);
+                    g.fillRect (bar.withWidth (bar.getWidth() * juce::jlimit (0.0f, 1.0f, d.bandGr[(size_t) b].load() / 12.0f)));
+                }
+            }
+        }
+    }
+
+private:
+    void build()
+    {
+        attachments.clear();
+        combos.clear();
+        comps.clear();
+        for (auto& b : bandBtns) b.setVisible (section == 0);
+
+        auto db = [] (double x) { return juce::String (x, 1) + " dB"; };
+        auto ms = [] (double x) { return juce::String (x, x < 10.0 ? 1 : 0) + " ms"; };
+        auto ratio = [] (double x) { return juce::String (x, 1) + ":1"; };
+        auto hz = [] (double x) { return x >= 1000.0 ? juce::String (x / 1000.0, 2) + " kHz" : juce::String ((int) std::lround (x)) + " Hz"; };
+        auto pctS = [] (double x) { return juce::String ((int) std::lround (x)) + " %"; };
+
+        auto knob = [this] (const juce::String& id, const juce::String& title, std::function<juce::String (double)> f, int x, int w)
+        {
+            auto k = std::make_unique<Knob> (proc.apvts, id, title, std::move (f));
+            k->setBounds (x, 0, w, 92);
+            addAndMakeVisible (*k);
+            comps.push_back (std::move (k));
+        };
+        auto toggle = [this] (const juce::String& id, const juce::String& text, juce::Rectangle<int> r, const juce::String& tip)
+        {
+            auto t = std::make_unique<Toggle> (proc.apvts, id, text);
+            t->setBounds (r);
+            t->setTooltip (tip);
+            addAndMakeVisible (*t);
+            comps.push_back (std::move (t));
+        };
+        auto combo = [this] (const juce::String& id, const juce::StringArray& items, juce::Rectangle<int> r)
+        {
+            auto c = std::make_unique<juce::ComboBox>();
+            c->addItemList (items, 1);
+            c->setBounds (r);
+            addAndMakeVisible (*c);
+            attachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, id, *c));
+            combos.push_back (std::move (c));
+        };
+
+        if (section == 0)
+        {
+            const juce::String p = "m" + juce::String (band + 1) + "_";
+            toggle ("mb_on", "ON", { 484, 12, 100, 28 }, utf ("Compresi\xc3\xb3n por bandas con crossover de fase lineal (no cambia el sonido si est\xc3\xa1 apagada)."));
+            combo ("mb_bands", { "3 bandas", "4 bandas", "5 bandas" }, { 484, 52, 100, 28 });
+            combo ("mb_ms", { "Stereo", "Mid/Side" }, { 596, 52, 166, 28 });
+            knob (p + "thr", "UMBRAL", db, 770, 56);
+            knob (p + "ratio", "RATIO", ratio, 826, 56);
+            knob (p + "att", "ATAQUE", ms, 882, 56);
+            knob (p + "rel", "RELEASE", ms, 938, 56);
+            knob (p + "gain", "GANANCIA", db, 994, 56);
+            knob (p + "up", "HACIA ARRIBA", db, 1050, 56);
+            if (band < 4) knob ("xo" + juce::String (band + 1), "CORTE", hz, 1106, 56);
+        }
+        else if (section == 1)
+        {
+            toggle ("glue_on", "GLUE", { 484, 12, 110, 28 }, utf ("Compresor de bus suave para pegar la mezcla."));
+            toggle ("anti_pump", "ANTI-BOMBEO", { 484, 52, 110, 28 },
+                    utf ("Saca los graves del detector y alarga el release si detecta bombeo audible."));
+            knob ("glue_thr", "UMBRAL", db, 604, 70);
+            knob ("glue_ratio", "RATIO", ratio, 674, 70);
+            knob ("glue_att", "ATAQUE", ms, 744, 70);
+            knob ("glue_rel", "RELEASE", ms, 814, 70);
+            knob ("glue_gain", "GANANCIA", db, 884, 70);
+            knob ("dyn_mix", "MEZCLA", pctS, 974, 80);
+        }
+        else if (section == 2)
+        {
+            toggle ("tr_on", "TRANSIENTES", { 484, 12, 110, 28 }, utf ("Realza o suaviza el golpe (ataque) y las colas (sustain)."));
+            knob ("tr_att", "ATAQUE", pctS, 604, 76);
+            knob ("tr_sus", "SUSTAIN", pctS, 680, 76);
+        }
+        else
+        {
+            toggle ("ds_on", "DE-ESSER", { 484, 12, 110, 28 }, utf ("Baja las eses y agudos filosos solo cuando aparecen."));
+            toggle ("ds_wide", "MODO ANCHO", { 484, 52, 110, 28 }, utf ("Ancho: baja todo desde la frecuencia hacia arriba (shelf)."));
+            knob ("ds_freq", "FRECUENCIA", hz, 604, 76);
+            knob ("ds_thr", "UMBRAL", db, 680, 76);
+            knob ("ds_range", "RANGO", db, 756, 76);
+        }
+        repaint();
+    }
+
+    ApogeoProcessor& proc;
+    std::array<juce::TextButton, 4> sectionBtns;
+    std::array<juce::TextButton, 5> bandBtns;
+    std::vector<std::unique_ptr<juce::Component>> comps;
+    std::vector<std::unique_ptr<juce::ComboBox>> combos;
+    std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment>> attachments;
+    int section = 0, band = 0;
+};
 } // namespace apogeo::views
