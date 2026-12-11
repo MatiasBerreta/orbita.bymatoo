@@ -11,6 +11,7 @@
 #include "../Common/ResonanceSuppressor.h"
 #include "../Common/Dynamics.h"
 #include "../Common/Saturation.h"
+#include "../Common/Stereo.h"
 
 namespace apogeo
 {
@@ -92,6 +93,7 @@ public:
     orbita::EqEngine eq;
     orbita::ResonanceSuppressor suppressor;
     orbita::DynamicsEngine dynamics;
+    orbita::StereoImager stereo;
     void readDynamics (orbita::DynamicsSettings& out) const;
     void readBands (std::array<orbita::BandSettings, orbita::EqEngine::kBands>& out) const;
     static juce::String bandParam (int band, const char* name) { return "b" + juce::String (band + 1) + "_" + name; }

@@ -11,6 +11,7 @@
 #include "../Source/Common/ResonanceSuppressor.h"
 #include "../Source/Common/Dynamics.h"
 #include "../Source/Common/Saturation.h"
+#include "../Source/Common/Stereo.h"
 
 namespace
 {
@@ -527,6 +528,78 @@ int main()
             std::printf ("       (sub: 40 Hz a %.1f dB del fundamental)\n", rel);
             check ("sub-armonicos: genera la octava de abajo (> -20 dB)", rel > -20.0 ? 1.0 : 0.0, 1.0, 0.0);
         }
+    }
+
+    // ===== Estéreo =====
+    {
+        std::printf ("\n=== Estereo ===\n");
+        const double sr = 48000.0;
+        // corre el imager con L = a·sin, R = b·sin y devuelve amplitudes de salida (L, R) y correlación
+        auto runSt = [&] (const orbita::StereoSettings& s, double hz, double a, double b, double& outL, double& outR, double& corr)
+        {
+            orbita::StereoImager im; im.prepare (sr); im.setSettings (s);
+            const int n = 3 * (int) sr;
+            std::vector<float> l ((size_t) n), r ((size_t) n);
+            for (int i = 0; i < n; ++i)
+            {
+                const double x = std::sin (2.0 * pi * hz * i / sr);
+                l[(size_t) i] = (float) (a * x); r[(size_t) i] = (float) (b * x);
+            }
+            im.process (l.data(), r.data(), n);
+            double el = 0, er = 0, elr = 0;
+            for (int i = 2 * (int) sr; i < n; ++i)
+            {
+                el += (double) l[(size_t) i] * l[(size_t) i];
+                er += (double) r[(size_t) i] * r[(size_t) i];
+                elr += (double) l[(size_t) i] * r[(size_t) i];
+            }
+            const int len = (int) sr;
+            outL = std::sqrt (2.0 * el / len); outR = std::sqrt (2.0 * er / len);
+            corr = elr / std::sqrt (el * er + 1.0e-20);
+        };
+        double oL, oR, c;
+        orbita::StereoSettings s; s.monoBass = false;
+        double worst = 0.0;
+        for (double hz : { 60.0, 120.0, 1000.0, 4000.0, 12000.0 })
+        {
+            runSt (s, hz, 1.0, 0.0, oL, oR, c);   // solo L: debe seguir solo en L
+            worst = std::max ({ worst, std::fabs (20.0 * std::log10 (oL)), oR > 1.0e-3 ? 60.0 + 20.0 * std::log10 (oR) : 0.0 });
+        }
+        check ("estereo 100 %: transparente (peor desvio, dB)", worst, 0.0, 0.05);
+
+        s.monoBass = true;
+        runSt (s, 50.0, 0.5, -0.5, oL, oR, c);
+        check ("graves mono: side de 50 Hz anulado (dB)", 20.0 * std::log10 (oL + 1.0e-9) < -30.0 ? 1.0 : 0.0, 1.0, 0.0);
+        runSt (s, 1000.0, 0.5, -0.5, oL, oR, c);
+        check ("graves mono: side de 1 kHz intacto (dB)", 20.0 * std::log10 (oL / 0.5), 0.0, 0.1);
+
+        s = {}; s.monoBass = false; s.width = { 1.0f, 1.0f, 2.0f };
+        runSt (s, 10000.0, 1.0, 0.0, oL, oR, c);
+        check ("ancho agudos 200 %: L = M + 2S (dB)", 20.0 * std::log10 (oL), 20.0 * std::log10 (1.5), 0.1);
+
+        s = {}; s.monoBass = false; s.corrFix = true; s.corrMin = 0.0f;
+        {
+            // M y S no correlacionados (frecuencias distintas), side 3 veces más fuerte: correlación -0.8
+            orbita::StereoImager im; im.prepare (sr); im.setSettings (s);
+            const int n = 3 * (int) sr;
+            std::vector<float> l ((size_t) n), r ((size_t) n);
+            for (int i = 0; i < n; ++i)
+            {
+                const double m = 0.25 * std::sin (2.0 * pi * 1000.0 * i / sr), sd = 0.75 * std::sin (2.0 * pi * 1370.0 * i / sr);
+                l[(size_t) i] = (float) (m + sd); r[(size_t) i] = (float) (m - sd);
+            }
+            im.process (l.data(), r.data(), n);
+            double el = 0, er = 0, elr = 0;
+            for (int i = 2 * (int) sr; i < n; ++i)
+            {
+                el += (double) l[(size_t) i] * l[(size_t) i];
+                er += (double) r[(size_t) i] * r[(size_t) i];
+                elr += (double) l[(size_t) i] * r[(size_t) i];
+            }
+            check ("correccion de correlacion: de -0.8 sube a 0", elr / std::sqrt (el * er), 0.0, 0.06);
+        }
+        runSt (s, 1000.0, 1.0, 0.8, oL, oR, c);
+        check ("correccion de correlacion: no toca senal sana (dB)", 20.0 * std::log10 (oL), 0.0, 0.05);
     }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
     return failures == 0 ? 0 : 1;

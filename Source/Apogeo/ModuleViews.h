@@ -602,4 +602,56 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttach;
     std::vector<std::unique_ptr<Knob>> knobs;
 };
+
+//==============================================================================
+class StereoView : public ModuleView
+{
+public:
+    explicit StereoView (ApogeoProcessor& p) : proc (p)
+    {
+        auto pc = [] (double x) { return juce::String ((int) std::lround (x)) + " %"; };
+        auto hz = [] (double x) { return x >= 1000.0 ? juce::String (x / 1000.0, 1) + " kHz" : juce::String ((int) std::lround (x)) + " Hz"; };
+        auto corr = [] (double x) { return juce::String (x / 100.0, 2); };
+        onBtn = std::make_unique<Toggle> (proc.apvts, "st_on", utf ("EST\xc3\x89REO"));
+        monoBtn = std::make_unique<Toggle> (proc.apvts, "st_mono", "GRAVES MONO");
+        monoBtn->setTooltip (utf ("Pone en mono todo lo que est\xc3\xa1 por debajo del corte: el bajo y el kick quedan s\xc3\xb3lidos en el club."));
+        corrBtn = std::make_unique<Toggle> (proc.apvts, "st_corr", "CORREGIR FASE");
+        corrBtn->setTooltip (utf ("Si la correlaci\xc3\xb3n cae por debajo del m\xc3\xadnimo, baja el side lo justo (evita que algo desaparezca en mono)."));
+        knobs.push_back (std::make_unique<Knob> (proc.apvts, "st_mono_freq", "CORTE MONO", hz));
+        knobs.push_back (std::make_unique<Knob> (proc.apvts, "st_w_low", "GRAVES", pc));
+        knobs.push_back (std::make_unique<Knob> (proc.apvts, "st_w_mid", "MEDIOS", pc));
+        knobs.push_back (std::make_unique<Knob> (proc.apvts, "st_w_high", "AGUDOS", pc));
+        knobs.push_back (std::make_unique<Knob> (proc.apvts, "st_high_freq", "CORTE AGUDOS", hz));
+        knobs.push_back (std::make_unique<Knob> (proc.apvts, "st_corr_min", utf ("M\xc3\x8dNIMO"), corr));
+        for (juce::Component* c : std::initializer_list<juce::Component*> { onBtn.get(), monoBtn.get(), corrBtn.get() })
+            addAndMakeVisible (c);
+        for (auto& k : knobs) addAndMakeVisible (*k);
+    }
+
+    void resized() override
+    {
+        onBtn->setBounds (296, 12, 128, 28);
+        monoBtn->setBounds (296, 52, 128, 28);
+        for (int i = 0; i < 5; ++i) knobs[(size_t) i]->setBounds (432 + i * 80, 0, 78, 92);
+        corrBtn->setBounds (840, 12, 136, 28);
+        knobs[5]->setBounds (986, 0, 78, 92);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        const bool on = proc.apvts.getRawParameterValue ("st_on")->load() > 0.5f;
+        const float c = proc.correlation.value.load(), lc = proc.stereo.lowCorrelation.load();
+        const float red = proc.stereo.sideReductionDb.load();
+        Readout r { g };
+        r.line ("ESTADO", on ? "activo" : "neutro", on ? Colours::accent : Colours::textDim);
+        r.line (utf ("CORRELACI\xc3\x93N"), juce::String (c, 2), c < 0.0f ? Colours::danger : (c < 0.3f ? Colours::warn : Colours::text));
+        r.line ("CORR. GRAVES", juce::String (lc, 2), lc < 0.5f ? Colours::warn : Colours::text);
+        r.line ("SIDE CORREGIDO", red > 0.05f ? "-" + juce::String (red, 1) + " dB" : juce::String ("0.0 dB"), red > 0.05f ? Colours::warn : Colours::text);
+    }
+
+private:
+    ApogeoProcessor& proc;
+    std::unique_ptr<Toggle> onBtn, monoBtn, corrBtn;
+    std::vector<std::unique_ptr<Knob>> knobs;
+};
 } // namespace apogeo::views

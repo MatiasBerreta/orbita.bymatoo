@@ -359,6 +359,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
     layout.add (fl ("sat_sub", "Sub Harmonics", 0.0f, 100.0f, 1.0f, 1.0f, 0.0f, "%"));
     layout.add (fl ("sat_mix", "Saturation Mix", 0.0f, 100.0f, 1.0f, 1.0f, 100.0f, "%"));
     layout.add (fl ("sat_out", "Saturation Output", -12.0f, 12.0f, 0.1f, 1.0f, 0.0f, "dB"));
+
+    // Estéreo
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "st_on", 1 }, "Stereo", false));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "st_mono", 1 }, "Mono Bass", true));
+    layout.add (fl ("st_mono_freq", "Mono Bass Freq", 40.0f, 250.0f, 1.0f, 0.6f, 120.0f, "Hz"));
+    layout.add (fl ("st_w_low", "Width Low", 0.0f, 200.0f, 1.0f, 1.0f, 100.0f, "%"));
+    layout.add (fl ("st_w_mid", "Width Mid", 0.0f, 200.0f, 1.0f, 1.0f, 100.0f, "%"));
+    layout.add (fl ("st_w_high", "Width High", 0.0f, 200.0f, 1.0f, 1.0f, 100.0f, "%"));
+    layout.add (fl ("st_high_freq", "Width High Freq", 1500.0f, 12000.0f, 1.0f, 0.5f, 4000.0f, "Hz"));
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "st_corr", 1 }, "Correlation Fix", false));
+    layout.add (fl ("st_corr_min", "Correlation Min", -50.0f, 50.0f, 1.0f, 1.0f, 0.0f, "%"));
     return layout;
 }
 
@@ -397,6 +408,7 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     eq.prepare (sampleRate);
     suppressor.prepare (sampleRate);
     dynamics.prepare (sampleRate);
+    stereo.prepare (sampleRate);
 
     // saturación (x4 propio)
     satOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
@@ -496,7 +508,26 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
 
     processSaturation (buffer, numCh);
 
-    // (próximo módulo: estéreo)
+    // Estéreo (latencia 0). Apagado corre en neutro (100 %, sin mono) para que prender/apagar
+    // no produzca saltos de fase; los anchos se suavizan dentro del imager.
+    if (numCh > 1)
+    {
+        auto v = [this] (const char* id) { return apvts.getRawParameterValue (id)->load(); };
+        orbita::StereoSettings ss;
+        ss.lowSplit = v ("st_mono_freq");
+        ss.highSplit = v ("st_high_freq");
+        if (v ("st_on") > 0.5f)
+        {
+            ss.monoBass = v ("st_mono") > 0.5f;
+            ss.width = { v ("st_w_low") / 100.0f, v ("st_w_mid") / 100.0f, v ("st_w_high") / 100.0f };
+            ss.corrFix = v ("st_corr") > 0.5f;
+            ss.corrMin = v ("st_corr_min") / 100.0f;
+        }
+        else
+            ss.monoBass = false;
+        stereo.setSettings (ss);
+        stereo.process (buffer.getWritePointer (0), buffer.getWritePointer (1), buffer.getNumSamples());
+    }
 
     // 6 · Loudness final
     processLoudness (buffer, numCh);

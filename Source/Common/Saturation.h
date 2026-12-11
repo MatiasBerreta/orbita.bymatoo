@@ -64,7 +64,8 @@ inline double shape (SatMode m, double u)
     switch (m)
     {
         case SatMode::tape:       return std::tanh (u);
-        case SatMode::tube:       { const double a = u + 0.3 * u * u / (1.0 + std::fabs (u)); return std::tanh (a); }
+        case SatMode::tube:       { constexpr double b = 0.35, tb = 0.33637554, d = 1.0 - tb * tb;   // tanh con bias: pares fuertes
+                                    return (std::tanh (u + b) - tb) / d; }
         case SatMode::transistor: return u / std::pow (1.0 + std::pow (std::fabs (u), 2.5), 0.4);
     }
     return u;
@@ -206,7 +207,7 @@ public:
             double sub = sign * env;
             sub = outLp[1].lp (outLp[0].lp (sub));
             sub = outHp.hp (sub);
-            const float add = (float) (amount * 1.5 * sub);
+            const float add = (float) (amount * 0.75 * sub);
             l[i] += add;
             if (! mono) r[i] += add;
         }
