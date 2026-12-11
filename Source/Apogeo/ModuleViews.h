@@ -483,8 +483,8 @@ private:
             knob (p + "ratio", "RATIO", ratio, 826, 56);
             knob (p + "att", "ATAQUE", ms, 882, 56);
             knob (p + "rel", "RELEASE", ms, 938, 56);
-            knob (p + "gain", "GANANCIA", db, 994, 56);
-            knob (p + "up", "HACIA ARRIBA", db, 1050, 56);
+            knob (p + "gain", "SALIDA", db, 994, 56);
+            knob (p + "up", "ARRIBA", db, 1050, 56);
             if (band < 4) knob ("xo" + juce::String (band + 1), "CORTE", hz, 1106, 56);
         }
         else if (section == 1)
@@ -523,5 +523,83 @@ private:
     std::vector<std::unique_ptr<juce::ComboBox>> combos;
     std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment>> attachments;
     int section = 0, band = 0;
+};
+
+//==============================================================================
+class SaturationView : public ModuleView
+{
+public:
+    explicit SaturationView (ApogeoProcessor& p) : proc (p)
+    {
+        onBtn = std::make_unique<Toggle> (proc.apvts, "sat_on", utf ("SATURACI\xc3\x93N"));
+        onBtn->setTooltip (utf ("Sobremuestreada x4. Las se\xc3\xb1" "ales bajas pasan sin cambio de nivel: solo se colorean los picos."));
+        mode.addItemList (juce::StringArray { "Cinta", utf ("V\xc3\xa1lvula"), "Transistor" }, 1);
+        modeAttach = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, "sat_mode", mode);
+        addAndMakeVisible (*onBtn);
+        addAndMakeVisible (mode);
+
+        auto db = [] (double x) { return juce::String (x, 1) + " dB"; };
+        auto pc = [] (double x) { return juce::String ((int) std::lround (x)) + " %"; };
+        const struct { const char* id; const char* title; bool isDb; } defs[] {
+            { "sat_drive", "EMPUJE", true }, { "sat_low", "GRAVES", false }, { "sat_mid", "MEDIOS", false },
+            { "sat_high", "AGUDOS", false }, { "sat_excite", "AIRE", false }, { "sat_sub", "SUB", false },
+            { "sat_mix", "MEZCLA", false }, { "sat_out", "SALIDA", true } };
+        for (auto& d : defs)
+        {
+            knobs.push_back (std::make_unique<Knob> (proc.apvts, d.id, d.title, d.isDb ? std::function<juce::String (double)> (db)
+                                                                                         : std::function<juce::String (double)> (pc)));
+            addAndMakeVisible (*knobs.back());
+        }
+        knobs[4]->setTooltip (utf ("Exciter: agrega arm\xc3\xb3nicos pares solo arriba de 6 kHz."));
+        knobs[5]->setTooltip (utf ("Sub-arm\xc3\xb3nicos: genera la octava de abajo del grave. Usar con cuidado en club."));
+    }
+
+    void resized() override
+    {
+        onBtn->setBounds (296, 12, 128, 28);
+        mode.setBounds (296, 52, 128, 28);
+        for (size_t i = 0; i < knobs.size(); ++i)
+            knobs[i]->setBounds (432 + (int) i * 74, 0, 72, 92);
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto v = [this] (const char* id) { return proc.apvts.getRawParameterValue (id)->load(); };
+        const bool on = v ("sat_on") > 0.5f;
+        const int m = juce::jlimit (0, 2, (int) std::lround (v ("sat_mode")));
+        const juce::String modes[] { "Cinta", utf ("V\xc3\xa1lvula"), "Transistor" };
+        Readout r { g };
+        r.line ("ESTADO", on ? "activa" : "apagada", on ? Colours::accent : Colours::textDim);
+        r.line (utf ("CAR\xc3\x81" "CTER"), modes[m]);
+        r.line ("SOBREMUESTREO", "x4 (sin aliasing)");
+        r.line ("EMPUJE", juce::String (v ("sat_drive"), 1) + " dB");
+
+        // curva de transferencia con el empuje actual
+        auto area = juce::Rectangle<float> (1028.0f, 8.0f, 128.0f, 76.0f);
+        g.setColour (Colours::panelHi);
+        g.fillRoundedRectangle (area, 6.0f);
+        g.setColour (Colours::grid);
+        g.drawLine (area.getX(), area.getCentreY(), area.getRight(), area.getCentreY(), 1.0f);
+        g.drawLine (area.getCentreX(), area.getY(), area.getCentreX(), area.getBottom(), 1.0f);
+        const double gain = std::pow (10.0, v ("sat_drive") / 20.0);
+        juce::Path p;
+        for (int i = 0; i <= 64; ++i)
+        {
+            const double x = -1.0 + 2.0 * i / 64.0;
+            const double y = gain > 1.0001 ? orbita::shape ((orbita::SatMode) m, gain * x) / gain : x;
+            const float px = area.getX() + (float) (i / 64.0) * area.getWidth();
+            const float py = area.getCentreY() - (float) juce::jlimit (-1.0, 1.0, y) * (area.getHeight() * 0.45f);
+            if (i == 0) p.startNewSubPath (px, py); else p.lineTo (px, py);
+        }
+        g.setColour (on ? Colours::warn : Colours::textDim);
+        g.strokePath (p, juce::PathStrokeType (1.6f));
+    }
+
+private:
+    ApogeoProcessor& proc;
+    std::unique_ptr<Toggle> onBtn;
+    juce::ComboBox mode;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttach;
+    std::vector<std::unique_ptr<Knob>> knobs;
 };
 } // namespace apogeo::views

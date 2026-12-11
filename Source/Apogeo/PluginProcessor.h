@@ -10,6 +10,7 @@
 #include "../Common/EqEngine.h"
 #include "../Common/ResonanceSuppressor.h"
 #include "../Common/Dynamics.h"
+#include "../Common/Saturation.h"
 
 namespace apogeo
 {
@@ -124,6 +125,14 @@ private:
     void processLoudness (juce::AudioBuffer<float>&, int numCh);
     void autoLoudnessStep();
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampler;
+    // saturación: x4 propio, dry retrasado lo mismo para prender/apagar sin clicks
+    std::unique_ptr<juce::dsp::Oversampling<float>> satOs;
+    orbita::Saturator saturator;
+    orbita::SubHarmonic subHarmonic;
+    juce::AudioBuffer<float> satWet, satDelay, satUpDry;
+    int satLatency = 0, satDelayPos = 0;
+    juce::LinearSmoothedValue<float> satOnSmooth;
+    void processSaturation (juce::AudioBuffer<float>&, int numCh);
     orbita::LookaheadLimiter limiter;
     orbita::TruePeakStage tpStage;
 

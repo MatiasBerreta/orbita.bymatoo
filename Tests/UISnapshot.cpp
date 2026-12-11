@@ -34,6 +34,7 @@ int main()
     setP ("b3_on", 1.0f); setP ("b3_gain", -3.0f); setP ("b3_freq", 350.0f);
     setP ("b5_on", 1.0f); setP ("b5_gain", 2.0f); setP ("b6_on", 1.0f); setP ("b6_gain", 1.5f);
     setP ("res_on", 1.0f);
+    setP ("sat_on", 1.0f); setP ("sat_drive", 6.0f);
 
     // empuje de +10 dB contra el limitador (techo -1 dBTP)
     if (auto* d = proc->apvts.getParameter ("drive"))

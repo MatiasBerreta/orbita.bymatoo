@@ -346,6 +346,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout ApogeoProcessor::createLayou
 
     layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "anti_pump", 1 }, "Anti Pumping", true));
     layout.add (fl ("dyn_mix", "Dynamics Mix", 0.0f, 100.0f, 1.0f, 1.0f, 100.0f, "%"));
+
+    // Saturación
+    layout.add (std::make_unique<juce::AudioParameterBool> (ParameterID { "sat_on", 1 }, "Saturation", false));
+    layout.add (std::make_unique<juce::AudioParameterChoice> (ParameterID { "sat_mode", 1 }, "Saturation Mode",
+        juce::StringArray { "Cinta", juce::String::fromUTF8 ("V\xc3\xa1lvula"), "Transistor" }, 0));
+    layout.add (fl ("sat_drive", "Saturation Drive", 0.0f, 24.0f, 0.1f, 1.0f, 6.0f, "dB"));
+    layout.add (fl ("sat_low", "Saturation Low", 0.0f, 100.0f, 1.0f, 1.0f, 50.0f, "%"));
+    layout.add (fl ("sat_mid", "Saturation Mid", 0.0f, 100.0f, 1.0f, 1.0f, 100.0f, "%"));
+    layout.add (fl ("sat_high", "Saturation High", 0.0f, 100.0f, 1.0f, 1.0f, 70.0f, "%"));
+    layout.add (fl ("sat_excite", "Exciter", 0.0f, 100.0f, 1.0f, 1.0f, 0.0f, "%"));
+    layout.add (fl ("sat_sub", "Sub Harmonics", 0.0f, 100.0f, 1.0f, 1.0f, 0.0f, "%"));
+    layout.add (fl ("sat_mix", "Saturation Mix", 0.0f, 100.0f, 1.0f, 1.0f, 100.0f, "%"));
+    layout.add (fl ("sat_out", "Saturation Output", -12.0f, 12.0f, 0.1f, 1.0f, 0.0f, "dB"));
     return layout;
 }
 
@@ -384,6 +397,20 @@ void ApogeoProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     eq.prepare (sampleRate);
     suppressor.prepare (sampleRate);
     dynamics.prepare (sampleRate);
+
+    // saturación (x4 propio)
+    satOs = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, true);
+    satOs->initProcessing ((size_t) maxBlock);
+    satLatency = (int) std::lround (satOs->getLatencyInSamples());
+    saturator.prepare (sampleRate * 4.0);
+    subHarmonic.prepare (sampleRate);
+    satWet.setSize (2, maxBlock, false, true, true);
+    satUpDry.setSize (2, maxBlock * 4, false, true, true);
+    satDelay.setSize (2, juce::jmax (1, satLatency), false, true, true);
+    satDelay.clear();
+    satDelayPos = 0;
+    satOnSmooth.reset (sampleRate, 0.03);
+    satOnSmooth.setCurrentAndTargetValue (apvts.getRawParameterValue ("sat_on")->load() > 0.5f ? 1.0f : 0.0f);
     firSize = sampleRate <= 50000.0 ? 8192 : (sampleRate <= 100000.0 ? 16384 : 32768);
     linearFir.prepare ({ sampleRate, (juce::uint32) maxBlock, 2 });
     linearFir.reset();
@@ -467,7 +494,9 @@ void ApogeoProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Midi
         dynamics.process (buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : buffer.getWritePointer (0), n);
     }
 
-    // (próximos módulos: saturación, estéreo)
+    processSaturation (buffer, numCh);
+
+    // (próximo módulo: estéreo)
 
     // 6 · Loudness final
     processLoudness (buffer, numCh);
@@ -581,9 +610,66 @@ void ApogeoProcessor::readDynamics (orbita::DynamicsSettings& s) const
     s.mix = v ("dyn_mix") / 100.0f;
 }
 
+// Saturación: la rama wet corre sobremuestreada x4; el dry se retrasa la misma latencia
+// del sobremuestreo, así se puede prender/apagar (y mezclar) sin clicks ni corrimientos.
+void ApogeoProcessor::processSaturation (juce::AudioBuffer<float>& buffer, int numCh)
+{
+    auto v = [this] (const char* id) { return apvts.getRawParameterValue (id)->load(); };
+    orbita::SatSettings s;
+    s.mode = (orbita::SatMode) juce::jlimit (0, 2, (int) std::lround (v ("sat_mode")));
+    s.driveDb = v ("sat_drive");
+    s.bandAmount = { v ("sat_low") / 100.0f, v ("sat_mid") / 100.0f, v ("sat_high") / 100.0f };
+    s.excite = v ("sat_excite") / 100.0f;
+    saturator.setSettings (s);
+    const float sub = v ("sat_sub") / 100.0f, mix = v ("sat_mix") / 100.0f;
+    const float outGain = juce::Decibels::decibelsToGain (v ("sat_out"));
+    satOnSmooth.setTargetValue (v ("sat_on") > 0.5f ? 1.0f : 0.0f);
+
+    const int total = buffer.getNumSamples();
+    for (int start = 0; start < total; start += maxBlock)
+    {
+        const int n = juce::jmin (maxBlock, total - start);
+        float* io[2] { buffer.getWritePointer (0, start), buffer.getWritePointer (numCh > 1 ? 1 : 0, start) };
+        for (int c = 0; c < 2; ++c)
+            satWet.copyFrom (c, 0, io[c], n);
+
+        subHarmonic.process (satWet.getWritePointer (0), satWet.getWritePointer (1), n, sub);
+        juce::dsp::AudioBlock<float> block (satWet.getArrayOfWritePointers(), 2, (size_t) n);
+        auto up = satOs->processSamplesUp (block);
+        const int un = (int) up.getNumSamples();
+        saturator.process (up.getChannelPointer (0), up.getChannelPointer (1), un,
+                           satUpDry.getWritePointer (0), satUpDry.getWritePointer (1));
+        // mezcla paralela en la tasa alta, contra el dry con la misma fase del crossover
+        for (int c = 0; c < 2; ++c)
+        {
+            float* w = up.getChannelPointer ((size_t) c);
+            const float* d = satUpDry.getReadPointer (c);
+            for (int i = 0; i < un; ++i)
+                w[i] = (d[i] + mix * (w[i] - d[i])) * outGain;
+        }
+        satOs->processSamplesDown (block);
+
+        const int len = satDelay.getNumSamples();
+        for (int i = 0; i < n; ++i)
+        {
+            const float g = satOnSmooth.getNextValue();
+            for (int c = 0; c < 2; ++c)
+            {
+                float* dl = satDelay.getWritePointer (c);
+                const float dry = satLatency > 0 ? dl[satDelayPos] : io[c][i];
+                dl[satDelayPos] = io[c][i];
+                const float wet = satWet.getSample (c, i);
+                if (c == 0 || numCh > 1)
+                    io[c][i] = dry + g * (wet - dry);
+            }
+            satDelayPos = (satDelayPos + 1) % len;
+        }
+    }
+}
+
 int ApogeoProcessor::computeLatency() const
 {
-    int lat = suppressor.getLatency() + dynamics.getLatency();
+    int lat = suppressor.getLatency() + dynamics.getLatency() + satLatency;
     if (oversampler != nullptr)
         lat += (int) std::lround (oversampler->getLatencyInSamples()) + lookaheadBase + tpStage.getLatency();
     if (linearActive.load())

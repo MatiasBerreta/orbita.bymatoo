@@ -10,6 +10,7 @@
 #include "../Source/Common/EqEngine.h"
 #include "../Source/Common/ResonanceSuppressor.h"
 #include "../Source/Common/Dynamics.h"
+#include "../Source/Common/Saturation.h"
 
 namespace
 {
@@ -441,6 +442,90 @@ int main()
                 maxG = std::max (maxG, ts.tick (v, v, 1.0f, 0.0f));
             }
             check ("transientes: realce de ataque > 3 dB", 20.0 * std::log10 (maxG) > 3.0 ? 1.0 : 0.0, 1.0, 0.0);
+        }
+    }
+
+    // ===== Saturación =====
+    {
+        std::printf ("\n=== Saturacion ===\n");
+        const double osr = 192000.0;
+        // amplitud de una frecuencia (Goertzel sobre un número entero de ciclos aprox.)
+        auto tone = [&] (const std::vector<float>& x, int from, int len, double hz, double rate)
+        {
+            double re = 0.0, im = 0.0;
+            for (int i = 0; i < len; ++i)
+            {
+                const double ph = 2.0 * pi * hz * (from + i) / rate;
+                re += x[(size_t) (from + i)] * std::cos (ph);
+                im += x[(size_t) (from + i)] * std::sin (ph);
+            }
+            return 2.0 * std::sqrt (re * re + im * im) / len;
+        };
+        auto runSat = [&] (const orbita::SatSettings& s, double hz, double amp)
+        {
+            orbita::Saturator sat; sat.prepare (osr); sat.setSettings (s);
+            const int n = (int) osr;
+            std::vector<float> l ((size_t) n), r ((size_t) n);
+            for (int i = 0; i < n; ++i) l[(size_t) i] = r[(size_t) i] = (float) (amp * std::sin (2.0 * pi * hz * i / osr));
+            sat.process (l.data(), r.data(), n);
+            return l;
+        };
+        auto dbRel = [] (double a, double b) { return 20.0 * std::log10 (a / b + 1.0e-12); };
+        const int seg = (int) osr / 2;
+
+        orbita::SatSettings s; s.driveDb = 0.0f;
+        double worst = 0.0;
+        for (double hz : { 60.0, 200.0, 1000.0, 4000.0, 12000.0 })
+        {
+            auto y = runSat (s, hz, 0.1);
+            worst = std::max (worst, std::fabs (dbRel (tone (y, seg, seg, hz, osr), 0.1)));
+        }
+        check ("saturacion: crossover plano (peor desvio, dB)", worst, 0.0, 0.05);
+
+        s.driveDb = 12.0f;
+        auto y = runSat (s, 1000.0, 0.003);
+        check ("saturacion: senal baja sin cambio de nivel", dbRel (tone (y, seg, seg, 1000.0, osr), 0.003), 0.0, 0.1);
+
+        y = runSat (s, 1000.0, 0.7);
+        const double f1 = tone (y, seg, seg, 1000.0, osr);
+        const double tapeH2 = dbRel (tone (y, seg, seg, 2000.0, osr), f1), tapeH3 = dbRel (tone (y, seg, seg, 3000.0, osr), f1);
+        std::printf ("       (cinta: H2 %.1f dB, H3 %.1f dB)\n", tapeH2, tapeH3);
+        check ("cinta: armonicos impares (H3 > -35 dB)", tapeH3 > -35.0 ? 1.0 : 0.0, 1.0, 0.0);
+        check ("cinta: sin pares (H2 < -60 dB)", tapeH2 < -60.0 ? 1.0 : 0.0, 1.0, 0.0);
+
+        s.mode = orbita::SatMode::tube;
+        y = runSat (s, 1000.0, 0.7);
+        const double tubeH2 = dbRel (tone (y, seg, seg, 2000.0, 1.0 * osr), tone (y, seg, seg, 1000.0, osr));
+        std::printf ("       (valvula: H2 %.1f dB)\n", tubeH2);
+        check ("valvula: armonicos pares (H2 > -35 dB)", tubeH2 > -35.0 ? 1.0 : 0.0, 1.0, 0.0);
+
+        s.mode = orbita::SatMode::transistor;
+        y = runSat (s, 1000.0, 0.7);
+        const double trH3 = dbRel (tone (y, seg, seg, 3000.0, osr), tone (y, seg, seg, 1000.0, osr));
+        std::printf ("       (transistor: H3 %.1f dB)\n", trH3);
+        check ("transistor: impares (H3 > -35 dB)", trH3 > -35.0 ? 1.0 : 0.0, 1.0, 0.0);
+
+        // exciter: drive 0, solo aire -> aparecen armónicos de 5 kHz
+        s = {}; s.driveDb = 0.0f;
+        auto y0 = runSat (s, 5000.0, 0.3);
+        s.excite = 1.0f;
+        auto y1 = runSat (s, 5000.0, 0.3);
+        const double ex = dbRel (tone (y1, seg, seg, 10000.0, osr), tone (y0, seg, seg, 10000.0, osr) + 1.0e-9);
+        check ("exciter: suma armonicos (10 kHz sube > 20 dB)", ex > 20.0 ? 1.0 : 0.0, 1.0, 0.0);
+        check ("exciter: fundamental casi igual (dB)", dbRel (tone (y1, seg, seg, 5000.0, osr), tone (y0, seg, seg, 5000.0, osr)), 0.0, 0.5);
+
+        // sub-armónicos: 80 Hz -> aparece 40 Hz
+        {
+            const double sr = 48000.0;
+            orbita::SubHarmonic sh; sh.prepare (sr);
+            const int n = 2 * (int) sr;
+            std::vector<float> l ((size_t) n), r ((size_t) n);
+            for (int i = 0; i < n; ++i) l[(size_t) i] = r[(size_t) i] = (float) (0.5 * std::sin (2.0 * pi * 80.0 * i / sr));
+            sh.process (l.data(), r.data(), n, 1.0f);
+            const int sg = (int) sr;
+            const double rel = dbRel (tone (l, sg, sg, 40.0, sr), tone (l, sg, sg, 80.0, sr));
+            std::printf ("       (sub: 40 Hz a %.1f dB del fundamental)\n", rel);
+            check ("sub-armonicos: genera la octava de abajo (> -20 dB)", rel > -20.0 ? 1.0 : 0.0, 1.0, 0.0);
         }
     }
     std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);

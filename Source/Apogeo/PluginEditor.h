@@ -100,7 +100,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> targetAttach;
 
     // módulos de la cadena, con pestañas
-    static constexpr int kNumModules = 5;
+    static constexpr int kNumModules = 6;
     std::array<std::unique_ptr<apogeo::views::ModuleView>, kNumModules> moduleViews;
     std::array<juce::TextButton, kNumModules> moduleTabs;
     int currentModule = 1;

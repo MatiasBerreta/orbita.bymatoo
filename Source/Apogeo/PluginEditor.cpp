@@ -376,8 +376,9 @@ ApogeoEditor::ApogeoEditor (ApogeoProcessor& p)
     moduleViews[1] = std::make_unique<apogeo::views::EqView> (proc);
     moduleViews[2] = std::make_unique<apogeo::views::SuppressorView> (proc);
     moduleViews[3] = std::make_unique<apogeo::views::DynamicsView> (proc);
-    moduleViews[4] = std::make_unique<apogeo::views::LoudnessView> (proc);
-    const char* tabNames[] { "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "LOUDNESS FINAL" };
+    moduleViews[4] = std::make_unique<apogeo::views::SaturationView> (proc);
+    moduleViews[5] = std::make_unique<apogeo::views::LoudnessView> (proc);
+    const char* tabNames[] { "ENTRADA", "EQ", "SUPRESOR", "DIN\xc3\x81MICA", "SATURACI\xc3\x93N", "LOUDNESS FINAL" };
 
     // EQ: puntos arrastrables sobre el espectro, sincronizados con la pestaña EQ
     auto* eqView = static_cast<apogeo::views::EqView*> (moduleViews[1].get());
@@ -570,7 +571,7 @@ void ApogeoEditor::paint (juce::Graphics& g)
     g.drawText (".BYMATOO", juce::Rectangle<int> (236, 22, 100, 18), juce::Justification::centredLeft);
     g.setColour (Colours::textDim);
     g.setFont (font (10.0f, true, 0.14f));
-    g.drawText (utf ("\xc3\x93RBITA \xc2\xb7 MASTERING \xc2\xb7 M\xc3\x93" "DULOS 1-5: MEDICI\xc3\x93N, ENTRADA, EQ, DIN\xc3\x81MICA Y LOUDNESS"),
+    g.drawText (utf ("\xc3\x93RBITA \xc2\xb7 SUITE DE MASTERING"),
                 juce::Rectangle<int> (73, 44, 420, 14), juce::Justification::centredLeft);
     g.drawText ("OBJETIVO", juce::Rectangle<int> (760, 18, 82, 28), juce::Justification::centredRight);
 
