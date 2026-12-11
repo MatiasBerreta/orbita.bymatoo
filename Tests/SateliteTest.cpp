@@ -665,6 +665,7 @@ int main()
         // headroom del mix bus: picos a -6 dBFS
         p->setType (kMixBus);
         p->tick();
+        runL (*p, [] (long) { return 0.0f; }, 8192);   // que termine la rampa del trim
         p->mix.resetMeasurement();
         runL (*p, [] (long t) { return (float) (0.25 * std::sin (2 * juce::MathConstants<double>::pi * 100.0 * t / kSr)); }, (long) kSr);
         p->runAuto (SateliteProcessor::kAutoMix, "t");
