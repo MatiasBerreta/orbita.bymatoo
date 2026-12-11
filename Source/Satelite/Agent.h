@@ -598,7 +598,9 @@ inline juce::var makeTool (const char* name, const juce::String& desc, const std
     juce::Array<juce::var> req;
     for (auto& kv : props) { p->setProperty (kv.first, kv.second); req.add (kv.first); }
     auto schema = jObj ({ { "type", "object" }, { "additionalProperties", false }, { "properties", juce::var (p) }, { "required", req } });
-    return jObj ({ { "name", name }, { "description", desc }, { "strict", true }, { "input_schema", schema } });
+    // sin "strict": con 13 herramientas la API rechaza la gramática compilada ("too large"). Los rangos, IDs y
+    // reglas se validan igual en el plugin (resolve, num, reglas de intención) antes de aplicar nada.
+    return jObj ({ { "name", name }, { "description", desc }, { "input_schema", schema } });
 }
 
 inline std::vector<std::pair<juce::String, juce::var>> chanProps()

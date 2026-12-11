@@ -1729,6 +1729,7 @@ int main()
             settle (30.0);
             const auto tools = juce::JSON::toString (agent::toolDefinitions());
             CHECK (tools.contains ("ajustar_picos_master") && agent::systemPrompt().contains ("-6 dBFS"), "la IA conoce la regla y tiene la herramienta ajustar_picos_master");
+            CHECK (! tools.contains ("\"strict\""), "herramientas sin strict (la API rechaza la gramatica de 13 herramientas estrictas)");
             CHECK (C[LEAD]->copilotoContext().contains ("Master: pico"), "la IA ve el pico del master en el contexto");
         }
 
