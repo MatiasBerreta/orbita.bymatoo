@@ -1498,6 +1498,290 @@ int main()
         CHECK (pad->network->slot (pad->getSlot()).measuredSection.load() == 1, "la Red sabe en que seccion se midio");
     }
 
+    //==========================================================================
+    std::printf ("\nPicos del master a -6 dBFS (Main en el master, todos los canales se mueven lo mismo)\n");
+    {
+        using namespace satelite;
+        // pura: el pico del tema completo, no el de lo que suena ahora
+        {
+            MasterPeaks m;
+            for (int s = 0; s < 80; ++s) m.add (s, s >= 40 ? -3.0f : -15.0f);   // break suave, drop fuerte
+            for (int s = 0; s < 40; ++s) m.add (s, -15.0f);                      // vuelve a sonar el break
+            CHECK (std::fabs (m.peak() + 3.0f) < 0.01f, "MasterPeaks: el pico es el del tema completo aunque ahora suene el break (%.1f)", m.peak());
+            m.shift (-3.0f);
+            CHECK (std::fabs (m.peak() + 6.0f) < 0.01f, "MasterPeaks: mover todo -3 dB corre el pico exacto (%.1f)", m.peak());
+            m.markStale();
+            for (int s = 0; s < 30; ++s) m.add (s, -16.0f);                      // la mezcla cambió: +2 dB donde ya se volvió a escuchar
+            bool est = false;
+            const float p = m.peak (&est);
+            CHECK (std::fabs (p - (-4.0f)) < 0.01f && est, "MasterPeaks: con la mezcla cambiada estima lo no escuchado (%.1f, estimado)", p);
+            MasterPeaks r;
+            CHECK (r.deserialize (m.serialize()) && std::fabs (r.peak() - m.peak()) < 0.01f, "MasterPeaks: se guarda con el proyecto");
+        }
+
+        const auto logFile = juce::File::getCurrentWorkingDirectory().getChildFile ("satelite-picos-test.jsonl");
+        struct Def { const char* name; Source::Kind kind; float db; };
+        const Def defs[] { { "Kick", Source::Kick, -9.0f }, { "Bass", Source::Bass, -12.0f }, { "Hat", Source::Hat, -14.0f },
+                           { "Lead", Source::Lead, -17.0f }, { "Pad", Source::Pad, -16.0f } };
+        constexpr int N = 5;
+        enum { KICK, BASS, HAT, LEAD, PAD };
+        const double kSong = 16.0;   // 8 s de break (sin kick ni bajo) + 8 s de drop, en loop
+
+        std::vector<std::unique_ptr<SateliteProcessor>> C;
+        std::unique_ptr<SateliteProcessor> M;
+        std::vector<Source> S;
+        float songDb = 0.0f;
+        long long t = 0;
+        float realPeak = -100.0f;    // pico real del master medido por la prueba (la suma que entra al Main)
+        bool mainChanged = false;    // el Main no tiene que tocar el audio
+
+        auto makeMain = [&] (const juce::MemoryBlock* st)
+        {
+            M = std::make_unique<SateliteProcessor>();
+            M->setPlayConfigDetails (2, 2, kSr, kBlock);
+            M->prepareToPlay (kSr, kBlock);
+            if (st != nullptr) M->setStateInformation (st->getData(), (int) st->getSize());
+            juce::AudioProcessor::TrackProperties tp; tp.name = "Main"; M->updateTrackProperties (tp);
+            M->useTestHost = true; M->testHost.playing = true; M->testHost.bpm = 140.0; M->testHost.timeSamples = t % (long long) (kSong * kSr);
+            M->tick();
+        };
+        auto makeChan = [&] (int i, const juce::MemoryBlock* st)
+        {
+            auto p = std::make_unique<SateliteProcessor>();
+            p->setPlayConfigDetails (2, 2, kSr, kBlock);
+            p->prepareToPlay (kSr, kBlock);
+            if (st != nullptr) p->setStateInformation (st->getData(), (int) st->getSize());
+            juce::AudioProcessor::TrackProperties tp; tp.name = defs[i].name; p->updateTrackProperties (tp);
+            p->agentLogFile = logFile;
+            p->tick();
+            C[(size_t) i] = std::move (p);
+        };
+        auto buildAll = [&] (float gainDb)
+        {
+            C.clear(); M.reset(); S.clear();
+            C.resize (N);
+            for (int i = 0; i < N; ++i) makeChan (i, nullptr);
+            makeMain (nullptr);
+            for (auto& d : defs) S.push_back ({ d.kind, d.db });
+            songDb = gainDb;
+        };
+        juce::AudioBuffer<float> b (2, kBlock), sum (2, kBlock), copy (2, kBlock);
+        auto play = [&] (double seconds, bool measure = true)
+        {
+            const long long songLen = (long long) (kSong * kSr);
+            for (int k = 0; k < (int) (seconds * kSr / kBlock); ++k, t += kBlock)
+            {
+                const long long pos = t % songLen;
+                if (pos < kBlock) M->testHost.timeSamples = pos;   // vuelve al principio del tema
+                const bool drop = pos >= songLen / 2;
+                sum.clear();
+                for (int i = 0; i < N; ++i)
+                {
+                    S[(size_t) i].render (b, t);
+                    if (! drop && (i == KICK || i == BASS)) b.clear();
+                    b.applyGain (juce::Decibels::decibelsToGain (songDb));
+                    C[(size_t) i]->processBlock (b, midi);
+                    for (int ch = 0; ch < 2; ++ch) sum.addFrom (ch, 0, b, ch, 0, kBlock);
+                }
+                if (measure) realPeak = juce::jmax (realPeak, juce::Decibels::gainToDecibels (sum.getMagnitude (0, kBlock), -100.0f));
+                copy.makeCopyOf (sum);
+                M->processBlock (sum, midi);
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int s = 0; s < kBlock; ++s)
+                        if (sum.getSample (ch, s) != copy.getSample (ch, s)) mainChanged = true;
+                if (k % 6 == 0) { for (auto& c : C) c->tick(); M->tick(); }
+            }
+        };
+        auto songPeak = [&] { realPeak = -100.0f; play (kSong); return realPeak; };   // una pasada completa del tema
+        auto faders = [&] { std::vector<float> f; for (auto& c : C) f.push_back (c->getParam ("fader")); return f; };
+        auto others = [&] (SateliteProcessor* p)
+        {
+            std::map<juce::String, float> m;
+            for (auto* prm : p->getParameters())
+                if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (prm))
+                    if (rp->getParameterID() != "fader") m[rp->getParameterID()] = rp->convertFrom0to1 (rp->getValue());
+            return m;
+        };
+        auto settle = [&] (double maxSeconds)   // toca hasta que el Main termina de ajustar y verificar
+        {
+            for (double s = 0; s < maxSeconds; s += 0.5)
+            {
+                play (0.5);
+                if (C[0]->network->peakBusy.load() == 0) return true;
+            }
+            return false;
+        };
+        auto printRow = [&] (const char* what, const std::vector<float>& f0, const std::vector<float>& f1, float m0, float m1)
+        {
+            std::printf ("        %s\n", what);
+            for (int i = 0; i < N; ++i)
+                std::printf ("          %-5s fader %+6.1f -> %+6.1f dB  (%+.1f)\n", defs[i].name, f0[(size_t) i], f1[(size_t) i], f1[(size_t) i] - f0[(size_t) i]);
+            std::printf ("          MASTER pico %+6.1f -> %+6.1f dBFS\n", m0, m1);
+        };
+        auto sameShift = [&] (const std::vector<float>& f0, const std::vector<float>& f1, float& shift)
+        {
+            shift = f1[0] - f0[0];
+            for (int i = 1; i < N; ++i) if (std::fabs ((f1[(size_t) i] - f0[(size_t) i]) - shift) > 0.02f) return false;
+            return true;
+        };
+
+        // ---- temas de distinto volumen: solo se mueve el master; el balance queda idéntico
+        int caso = 0;
+        for (float g : { +8.0f, 0.0f, -14.0f })
+        {
+            ++caso;
+            buildAll (g);
+            CHECK (M->getType() == kMain && M->isMainInstance(), "tema %d (%+.0f dB): la pista \"Main\" es la instancia Main", caso, g);
+            const float before = songPeak();
+            const float measured = C[0]->network->masterPeakDb.load();
+            CHECK (std::fabs (measured - before) < 0.3f, "tema %d: el Main mide el pico real del tema completo (%.1f vs %.1f dBFS)", caso, measured, before);
+            play (4.0);   // ahora suena solo el break: el pico sigue siendo el del drop
+            CHECK (std::fabs (C[0]->network->masterPeakDb.load() - before) < 0.3f, "tema %d: sonando el break, el pico sigue siendo el del tema completo", caso);
+
+            const auto f0 = faders();
+            std::vector<std::map<juce::String, float>> o0;
+            for (auto& c : C) o0.push_back (others (c.get()));
+            C[HAT]->requestPeakAdjust ("boton");
+            const bool done = settle (40.0);
+            const auto f1 = faders();
+            const float after = songPeak();
+            float shift = 0;
+            printRow (("tema " + juce::String (caso) + " (" + juce::String (g, 0) + " dB): boton \"Picos a -6\"").toRawUTF8(), f0, f1, before, after);
+            CHECK (done, "tema %d: el ajuste termino (ajuste + verificacion)", caso);
+            CHECK (sameShift (f0, f1, shift) && std::fabs (shift - (-6.0f - before)) < 0.6f,
+                   "tema %d: TODOS los canales se movieron lo mismo (%+.1f dB; faltaban %+.1f)", caso, shift, -6.0f - before);
+            CHECK (std::fabs (after + 6.0f) <= 0.5f, "tema %d: el master quedo en -6 dBFS (%.2f, medido en todo el tema)", caso, after);
+            bool same = true;
+            for (int i = 0; i < N; ++i) same &= others (C[(size_t) i].get()) == o0[(size_t) i];
+            CHECK (same, "tema %d: no toco nada mas que el fader de salida (EQ, compresion, envios, paneo iguales)", caso);
+            bool noneAt6 = true;
+            for (int i = 0; i < N; ++i) noneAt6 &= std::fabs ((f1[(size_t) i] - f0[(size_t) i]) - shift) < 0.02f;
+            CHECK (noneAt6, "tema %d: ningun canal se llevo a -6 por separado (diferencias entre canales identicas)", caso);
+            const auto rep = C[HAT]->peakReportLog.joinIntoString ("\n");
+            CHECK (rep.contains ("Picos del master") && rep.contains ("Verificado"), "tema %d: el chat informa antes -> despues y lo verifica:\n%s", caso,
+                   rep.replace ("\n", "\n          ").toRawUTF8());
+            CHECK (! mainChanged, "tema %d: el Main no cambia el sonido (pasa el audio intacto)", caso);
+        }
+
+        // ---- sin bucles: después del ajuste no corre solo
+        {
+            const int peakBefore = [&] { int n = 0; for (auto& c : C) n += c->countOrigin (kOrigPeak); return n; }();
+            const auto f0 = faders();
+            play (30.0);
+            const int peakAfter = [&] { int n = 0; for (auto& c : C) n += c->countOrigin (kOrigPeak); return n; }();
+            CHECK (peakAfter == peakBefore && faders() == f0 && C[0]->network->peakBusy.load() == 0,
+                   "sin bucles: 30 s mas de tema y el ajuste no vuelve a correr solo (%d cambios)", peakAfter - peakBefore);
+            int userOrig = 0;
+            for (auto& c : C) userOrig += c->countOrigin (kOrigUser);
+            CHECK (userOrig == 0, "el ajuste de picos no se confunde con cambios tuyos (%d)", userOrig);
+            C[KICK]->requestPeakAdjust ("boton");
+            settle (20.0);
+            CHECK (faders() == f0, "ya en -6: el boton no mueve nada (%s)", C[KICK]->lastPeakReport.toRawUTF8());
+        }
+
+        // ---- pedidos al asistente: primero lo pedido, después todo junto a -6 (sin deshacer lo pedido)
+        {
+            buildAll (0.0f);
+            songPeak();
+            C[HAT]->requestPeakAdjust ("boton");
+            settle (40.0);
+            struct Ped { int from; const char* text; int target; float relMin; };
+            const Ped peds[] { { LEAD, "sub\xc3\xad 4 dB el lead", LEAD, 3.5f },
+                               { PAD, "baj\xc3\xa1 3 dB el pad", PAD, -3.5f },
+                               { KICK, "sub\xc3\xad 6 dB el kick", KICK, 5.5f },
+                               { HAT, "m\xc3\xa1s brillo al hat", HAT, 0.0f } };
+            int n = 0;
+            for (auto& pd : peds)
+            {
+                ++n;
+                const auto f0 = faders();
+                const float m0 = C[0]->network->masterPeakDb.load();
+                auto r = C[(size_t) pd.from]->agentSubmit (juce::String::fromUTF8 (pd.text));
+                bool done = false;
+                for (double s = 0; s < 60.0 && ! done; s += 0.5)
+                {
+                    play (0.5);
+                    done = C[(size_t) pd.from]->agentLast().finished && C[0]->network->peakBusy.load() == 0;
+                }
+                const auto f1 = faders();
+                const float after = songPeak();
+                printRow ((juce::String ("pedido ") + juce::String (n) + ": \"" + juce::String::fromUTF8 (pd.text) + "\"").toRawUTF8(), f0, f1, m0, after);
+                // lo pedido, relativo a los demás canales que no se tocaron (el ajuste los movió a todos igual)
+                int ref = pd.target == KICK ? BASS : KICK;
+                const float rel = (f1[(size_t) pd.target] - f1[(size_t) ref]) - (f0[(size_t) pd.target] - f0[(size_t) ref]);
+                const bool relOk = pd.relMin > 0 ? rel >= pd.relMin : pd.relMin < 0 ? rel <= pd.relMin + 0.01f : rel >= -0.3f;
+                CHECK (done && r.question.isEmpty(), "pedido %d: aplicado, verificado y ajustado", n);
+                CHECK (relOk, "pedido %d: lo pedido se mantiene despues del ajuste (%s %+.1f dB respecto de %s)", n, defs[pd.target].name, rel, defs[ref].name);
+                CHECK (std::fabs (after + 6.0f) <= 0.5f, "pedido %d: el master vuelve a -6 dBFS (%.2f)", n, after);
+            }
+            // la IA también lo puede pedir (herramienta ajustar_picos_master), y el texto local lo entiende
+            auto rr = C[LEAD]->agentSubmit (juce::String::fromUTF8 ("ajust\xc3\xa1 los picos del master a -6"));
+            CHECK (rr.reply.contains ("-6") && rr.actions.empty(), "\"ajusta los picos del master\" -> ajuste de picos (%s)", rr.reply.upToFirstOccurrenceOf ("\n", false, false).toRawUTF8());
+            settle (30.0);
+            const auto tools = juce::JSON::toString (agent::toolDefinitions());
+            CHECK (tools.contains ("ajustar_picos_master") && agent::systemPrompt().contains ("-6 dBFS"), "la IA conoce la regla y tiene la herramienta ajustar_picos_master");
+            CHECK (C[LEAD]->copilotoContext().contains ("Master: pico"), "la IA ve el pico del master en el contexto");
+        }
+
+        // ---- Analizar: después del análisis también queda en -6
+        {
+            const auto f0 = faders();
+            C[BASS]->startAnalyze();
+            bool done = false;
+            for (double s = 0; s < 90.0 && ! done; s += 0.5)
+            {
+                play (0.5);
+                done = C[BASS]->analyzeState.load() == SateliteProcessor::kDone && C[0]->network->peakBusy.load() == 0
+                       && C[BASS]->peakReportLog.size() > 0;
+            }
+            const auto f1 = faders();
+            const float after = songPeak();
+            printRow ("Analizar", f0, f1, -6.0f, after);
+            CHECK (done, "Analizar pide el ajuste de picos al terminar");
+            CHECK (std::fabs (after + 6.0f) <= 0.5f, "despues de Analizar el master queda en -6 dBFS (%.2f)", after);
+        }
+
+        // ---- guardar y reabrir (en otro orden): no se ajusta solo, el pico del tema vuelve con el proyecto
+        {
+            std::vector<juce::MemoryBlock> st (N);
+            juce::MemoryBlock ms;
+            for (int i = 0; i < N; ++i) C[(size_t) i]->getStateInformation (st[(size_t) i]);
+            M->getStateInformation (ms);
+            const auto f0 = faders();
+            const float pk0 = C[0]->network->masterPeakDb.load();
+            C.clear(); M.reset();
+            C.resize (N);
+            makeMain (&ms);
+            for (int i : { PAD, HAT, KICK, LEAD, BASS }) makeChan (i, &st[(size_t) i]);
+            for (int k = 0; k < 20; ++k) { for (auto& c : C) c->tick(); M->tick(); }
+            CHECK (faders() == f0, "reabrir: los faders quedan como se guardaron (no se reajusta al cargar)");
+            CHECK (std::fabs (C[0]->network->masterPeakDb.load() - pk0) < 0.05f && C[0]->network->peakBusy.load() == 0,
+                   "reabrir: el pico del tema vuelve con el proyecto (%.1f dBFS) sin volver a medir", C[0]->network->masterPeakDb.load());
+            int orig = 0;
+            for (auto& c : C) orig += c->countOrigin (kOrigUser) + c->countOrigin (kOrigPeak);
+            CHECK (orig == 0, "reabrir: ningun cambio tuyo ni de picos inventado (%d)", orig);
+            const float after = songPeak();
+            CHECK (std::fabs (after + 6.0f) <= 0.5f && faders() == f0, "reabrir y tocar el tema: el master sigue en -6 dBFS (%.2f) y nada se movio", after);
+            auto r = C[PAD]->agentSubmit (juce::String::fromUTF8 ("sub\xc3\xad 3 dB el pad"));
+            bool done = false;
+            for (double s = 0; s < 60.0 && ! done; s += 0.5) { play (0.5); done = C[PAD]->agentLast().finished && C[0]->network->peakBusy.load() == 0; }
+            const float after2 = songPeak();
+            CHECK (done && std::fabs (after2 + 6.0f) <= 0.5f, "reabrir + pedido: el master vuelve a -6 dBFS (%.2f)", after2);
+        }
+
+        // ---- sin Main: avisa y no inventa
+        {
+            M.reset();
+            for (auto& c : C) c->tick();
+            const auto f0 = faders();
+            C[KICK]->requestPeakAdjust ("boton");
+            play (2.0);
+            CHECK (faders() == f0 && C[KICK]->lastPeakReport.contains ("Main"), "sin Main en el master: no mueve nada y explica como ponerlo");
+        }
+        C.clear();
+        logFile.deleteFile();
+    }
+
     std::printf (failures == 0 ? "\nTODO OK\n" : "\n%d FALLAS\n", failures);
     return failures == 0 ? 0 : 1;
 }

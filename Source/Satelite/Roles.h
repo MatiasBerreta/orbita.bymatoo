@@ -12,6 +12,7 @@ enum Level { kCanal = 0, kBus = 1 };
 enum Type
 {
     kKick = 0, kDrumsKick, kDrums, kClapSnare, kHatPerc, kBajo, kLead, kSynth, kPad, kFx, kVoz, kMixBus, kOtro,
+    kMain,   // en el master de Ableton: solo mide el pico del master (no procesa el sonido)
     kNumTypes
 };
 
@@ -38,6 +39,7 @@ inline const std::array<TypeInfo, kNumTypes> kTypes { {
     { "Voz",            -2.0f,  false },
     { "Mix Bus",         0.0f,  true },
     { "Otro",           -8.0f,  false },
+    { "Main (master)",   0.0f,  true },
 } };
 
 inline const std::array<const char*, kNumGroups> kGroups { { "Ninguno (al master)", "Drums", "Bajo", "Synths / Leads", "Pads / FX", "Voz" } };
@@ -53,6 +55,7 @@ inline int guessType (const juce::String& trackName, int fallback = kOtro)
             if (n.contains (w)) return true;
         return false;
     };
+    if (n.trim() == "main")                                          return kMain;   // la instancia que va en el master de Ableton
     if (has ({ "master", "mix bus", "mixbus", "2bus", "2 bus" }))   return kMixBus;
     if (has ({ "drum", "bateria", "batería", "perc bus" }))          return has ({ "kick", "bd" }) ? kDrumsKick : kDrums;
     if (has ({ "kick", "bombo", "bd " })  || n == "bd")             return kKick;

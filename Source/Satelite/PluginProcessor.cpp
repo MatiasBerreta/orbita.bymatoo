@@ -61,6 +61,8 @@ SateliteProcessor::SateliteProcessor()
     apvts.state.setProperty ("name", "SATELITE", nullptr);
     slotIndex = network->claim();
     seenAnalyzeSerial = network->analyzeSerial.load();
+    seenPeakReq = network->peakRequestSerialNow();
+    seenPeakReport = network->peakReportSerialNow();
     // ID estable: se guarda en el proyecto; una pista duplicada recibe uno nuevo (ver adoptUid)
     do uid = randomUid();
     while (slotIndex >= 0 && network->uidInUse (uid, slotIndex));
@@ -200,6 +202,35 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         testHost.ppq += n * testHost.bpm / (60.0 * sr);
         testHost.timeSamples += n;
     }
+
+    // ---- MAIN (en el master de Ableton): solo mide el pico por posición del tema; el sonido pasa intacto
+    if (isMain.load())
+    {
+        float pk = 0.0f;
+        for (int ch = 0; ch < numCh; ++ch) pk = juce::jmax (pk, main.getMagnitude (ch, 0, n));
+        const long long segLen = juce::jmax ((long long) 1, (long long) (sr * MasterPeaks::kSegSeconds));
+        if (host.playing && host.timeSamples >= 0)
+        {
+            const long long seg = host.timeSamples / segLen;
+            if (seg != curSeg) { if (curSeg >= 0) pushPeakItem (curSeg, satk::gainToDb (curSegPk)); curSeg = seg; curSegPk = 0.0f; }
+            curSegPk = juce::jmax (curSegPk, pk);
+        }
+        else if (curSeg >= 0) { pushPeakItem (curSeg, satk::gainToDb (curSegPk)); curSeg = -1; }
+        mainSamples += n;
+        mainSamplesNow.store (mainSamples);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const float d = satk::gainToDb (main.getMagnitude (juce::jmin (ch, numCh - 1), 0, n));
+            outMeterDb[(size_t) ch].store (juce::jmax (d, outMeterDb[(size_t) ch].load() - (float) (20.0 * n / sr), -100.0f));
+        }
+        if (slotIndex >= 0)
+        {
+            network->slot (slotIndex).lastAudioMs.store (nowMs());
+            network->slot (slotIndex).samplesDone.fetch_add (n);
+        }
+        return;
+    }
+    if (curSeg >= 0) curSeg = -1;
 
     if (resetRequested.exchange (false))
     {
@@ -392,6 +423,8 @@ void SateliteProcessor::trackOrigins()
         adoptUid();
         const bool ta = getParam ("trim_auto") > 0.5f;
         trimAutoState = ! ta ? 0 : ((bool) apvts.state.getProperty ("trimAutoDone", false) ? 2 : 1);
+        if (master.deserialize (apvts.state.getProperty ("masterSegs", "").toString()))   // el pico del tema vuelve con el proyecto
+            seenMixSerial = network->mixSerial.load();
     }
     for (auto* p : getParameters())
     {
@@ -416,6 +449,10 @@ void SateliteProcessor::onParamChanged (const juce::String& id, float before, fl
 
     if (origin == kOrigAi) { aiLocks[id] = after; saveLocks(); }
     else if ((origin == kOrigUser || origin == kOrigUndo) && aiLocks.erase (id) > 0) saveLocks();   // lo cambiaste vos: se libera
+    else if (origin == kOrigPeak && isLocked (id)) { aiLocks[id] = after; saveLocks(); }   // el ajuste de picos corre todo junto: sigue bloqueado
+
+    // la mezcla cambió: lo medido del master queda viejo (salvo la carga del proyecto y el ajuste de picos, que es exacto)
+    if (origin != kOrigHost && origin != kOrigPeak && slotIndex >= 0) network->mixSerial.fetch_add (1);
 
     // gain staging automático: solo cuando lo prendés vos (ni la carga del proyecto, ni la IA, ni deshacer)
     if (id == "trim_auto")
@@ -573,6 +610,7 @@ AutoContext SateliteProcessor::makeAutoContext() const
 
 int SateliteProcessor::runAuto (int modules, const juce::String& label, juce::uint32 group)
 {
+    if (getType() == kMain) return 0;   // el Main no procesa
     const auto ctx = makeAutoContext();
     Changes all;
     if (modules & kAutoClean)
@@ -615,6 +653,7 @@ int SateliteProcessor::runAuto (int modules, const juce::String& label, juce::ui
 void SateliteProcessor::tick()
 {
     trackOrigins();   // primero: quién cambió qué desde el último tick
+    isMain = getType() == kMain;
 
     // nombre y color de la pista de Ableton
     {
@@ -728,6 +767,17 @@ void SateliteProcessor::tick()
 
     publish();
     agentStep();
+    masterTick();
+
+    // resultado de un ajuste de picos que pidió esta instancia
+    if (slotIndex >= 0)
+        for (auto& rep : network->takePeakReports (seenPeakReport, uid))
+        {
+            lastPeakReport = rep;
+            peakReportLog.add (rep);
+            lastMessage = rep.upToFirstOccurrenceOf ("\n", false, false);
+            if (copiloto != nullptr) copiloto->postInfo (rep);
+        }
 }
 
 std::vector<BalanceEntry> SateliteProcessor::collectEntries()
@@ -736,6 +786,7 @@ std::vector<BalanceEntry> SateliteProcessor::collectEntries()
     for (int i : network->usedSlots())
     {
         auto& s = network->slot (i);
+        if (s.type.load() == kMain) continue;   // el master no se balancea
         BalanceEntry e;
         e.id = i;
         e.level = s.level; e.type = s.type; e.group = s.group;
@@ -753,6 +804,7 @@ void SateliteProcessor::coordinateAnalyze()
     for (int i : network->usedSlots())
     {
         auto& s = network->slot (i);
+        if (s.type.load() == kMain) continue;
         const bool playing = nowMs() - s.lastAudioMs.load() < 2000.0;
         if (playing && s.activeSeconds.load() < kAnalyzeSeconds) ready = false;
     }
@@ -767,6 +819,9 @@ void SateliteProcessor::coordinateAnalyze()
     analyzeState = kDone;
     runAuto (kAutoAll, "Analizar: " + getInstanceName(), seenAnalyzeSerial);
     lastMessage = "Analisis listo: gain staging, balance y limpieza en todas las instancias";
+    network->mixSerial.fetch_add (1);
+    if (network->mainSlot.load() >= 0) network->requestPeakAdjust ("Analizar", uid, seenAnalyzeSerial);
+    else lastMessage << u8 (" (sin instancia Main en el master: los picos no se ajustan a -6)");
 }
 
 void SateliteProcessor::applyBalance (std::vector<BalanceEntry>& entries, const juce::String& label, bool withGainStaging, juce::uint32 group)
@@ -828,7 +883,9 @@ void SateliteProcessor::balanceNow()
 //==============================================================================
 void SateliteProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (auto xml = apvts.copyState().createXml())
+    auto st = apvts.copyState();
+    if (isMain.load() && ! master.segs.empty()) st.setProperty ("masterSegs", master.serialize(), nullptr);
+    if (auto xml = st.createXml())
         copyXmlToBinary (*xml, destData);
 }
 
@@ -939,6 +996,7 @@ std::vector<agent::Channel> SateliteProcessor::agentChannels()
     for (int i : network->usedSlots())
     {
         auto& sl = network->slot (i);
+        if (sl.type.load() == kMain) continue;   // el Main solo mide el master: no es un canal
         agent::Channel c;
         c.uid = sl.uid.load(); c.slot = i; c.serial = sl.serial.load();
         c.name = (i == slotIndex ? getInstanceName() : sl.name).trim();
@@ -1022,6 +1080,23 @@ SateliteProcessor::AgentResult SateliteProcessor::agentSubmit (const juce::Strin
     {
         r.reply = r.question;
         for (auto& o : r.options) r.reply << "\n- " << o;
+        r.finished = true;
+        agentRun = std::move (run);
+        agentLogWrite (agentRun.result);
+        return agentRun.result;
+    }
+    if (r.actions.empty() && run.plan.peakAdjust)
+    {
+        r.reply = aiText.isNotEmpty() ? aiText + "\n" : juce::String();
+        if (slotIndex >= 0 && network->mainSlot.load() >= 0)
+        {
+            r.group = network->newRequestGroup();
+            r.reply << u8 ("Ajusto los picos del master a -6 dBFS moviendo todos los canales la misma cantidad (el balance no cambia). ")
+                    << masterStatus();
+            network->requestPeakAdjust (u8 ("pedido al asistente"), uid, r.group);
+        }
+        else
+            r.reply << u8 ("Para ajustar los picos del master a -6 dBFS falta un SATELITE de tipo \"Main (master)\" en el master de Ableton.");
         r.finished = true;
         agentRun = std::move (run);
         agentLogWrite (agentRun.result);
@@ -1274,8 +1349,15 @@ void SateliteProcessor::agentVerify (bool final)
             d.add ("FALLA: " + f.c->label() + (plan.keepLevel ? u8 (" no qued\xc3\xb3 con el mismo volumen (") : u8 (" qued\xc3\xb3 m\xc3\xa1s bajo (")) + signedDb (f.delta) + " dB).");
     }
 
-    // 4) headroom: nunca se baja lo que pediste; si algo tiene que bajar, baja el bus de mezcla y te aviso
-    if (r.applied)
+    // 4) picos del master a -6 dBFS: después del pedido se mueven TODOS los faders lo mismo (lo pedido queda igual
+    //    respecto de los demás). Lo hace la instancia Main; sin Main queda el aviso de headroom de siempre.
+    const bool hasMain = slotIndex >= 0 && network->mainSlot.load() >= 0;
+    if (r.applied && hasMain)
+    {
+        network->requestPeakAdjust (u8 ("pedido al asistente"), uid, r.group);
+        d.add (u8 ("Ahora ajusto los picos del master a -6 dBFS moviendo todos los canales la misma cantidad (lo que pediste queda igual respecto de los dem\xc3\xa1s)."));
+    }
+    else if (r.applied)
     {
         const agent::Channel* bus = nullptr;
         for (auto& c : chans) if (c.type == kMixBus && ! agent::hasTarget (plan, c.uid)) bus = &c;
@@ -1432,6 +1514,7 @@ juce::String SateliteProcessor::copilotoContext() const
     const auto chans = self->agentChannels();
     juce::String s;
     s << "Esta instancia: " << slotLabel (slotIndex) << "\n";
+    s << masterStatus() << u8 (" (regla: el pico del master queda en -6 dBFS; el plugin lo ajusta solo despu\xc3\xa9s de cada pedido)\n");
     if (hostBpm.load() > 0.0) s << "BPM de Ableton: " << juce::String (hostBpm.load(), 1) << "\n";
     static const char* secName[] { "-", "drop", "break" };
     s << u8 ("Parte del tema que suena ahora: ") << secName[juce::jlimit (0, 2, mix.section.load())] << "\n\n";
@@ -1529,4 +1612,220 @@ orbita::copiloto::Engine& SateliteProcessor::getCopiloto()
         copiloto = std::make_unique<orbita::copiloto::Engine> (std::move (h));
     }
     return *copiloto;
+}
+
+//==============================================================================
+// PICO DEL MASTER a -6 dBFS
+//
+// La instancia Main (en el master de Ableton) mide el pico del tema completo por posición (MasterPeaks).
+// Cuando se le pide (Analizar, un pedido al asistente o el botón) calcula cuánto le falta o sobra al pico para
+// llegar a -6 dBFS y mueve EXACTAMENTE esa cantidad el fader de salida de todas las instancias que suman directo
+// al master. Ningún canal se lleva a -6: todos se mueven lo mismo, así que el balance queda idéntico y no se toca
+// nada más (ni EQ, ni compresión, ni limitador). Después vuelve a medir y, si no quedó en -6 ± 0,5 dB, corrige.
+//==============================================================================
+void SateliteProcessor::pushPeakItem (long long seg, float pk)
+{
+    int s1, n1, s2, n2;
+    peakFifo.prepareToWrite (1, s1, n1, s2, n2);
+    if (n1 > 0) peakItems[(size_t) s1] = { seg, pk, mainSamples };
+    else if (n2 > 0) peakItems[(size_t) s2] = { seg, pk, mainSamples };
+    peakFifo.finishedWrite (n1 + n2);
+}
+
+void SateliteProcessor::requestPeakAdjust (const juce::String& reason, juce::uint32 group)
+{
+    if (slotIndex < 0) { lastMessage = u8 ("Fuera de la Red: no se puede ajustar el master"); return; }
+    if (network->mainSlot.load() < 0)
+    {
+        lastPeakReport = u8 ("Para ajustar los picos del master a -6 dBFS pon\xc3\xa9 un SATELITE en el master de Ableton (al final de la cadena) "
+                             "y eleg\xc3\xad el tipo \"Main (master)\". Solo mide: no cambia el sonido.");
+        lastMessage = u8 ("Falta la instancia Main en el master para ajustar los picos");
+        if (copiloto != nullptr) copiloto->postInfo (lastPeakReport);
+        return;
+    }
+    network->requestPeakAdjust (reason, uid, group != 0 ? group : network->newRequestGroup());
+}
+
+std::vector<int> SateliteProcessor::peakTargets()
+{
+    // las instancias que suman directo al master: el bus de mezcla si hay; si no, los buses y los canales sin bus
+    std::vector<int> out;
+    std::vector<BalanceEntry> entries;
+    for (int i : network->usedSlots())
+    {
+        auto& s = network->slot (i);
+        if (s.type.load() == kMain) continue;
+        BalanceEntry e; e.id = i; e.level = s.level; e.type = s.type; e.group = s.group;
+        entries.push_back (e);
+    }
+    for (auto& e : entries) if (e.type == kMixBus) out.push_back (e.id);
+    if (! out.empty()) return out;
+    for (auto& e : entries) if (balanceSetOf (e, entries) == 0) out.push_back (e.id);
+    return out;
+}
+
+juce::String SateliteProcessor::masterStatus() const
+{
+    if (slotIndex < 0) return {};
+    if (network->mainSlot.load() < 0) return u8 ("Master: sin instancia Main");
+    const float pk = network->masterPeakDb.load();
+    if (pk < -90.0f) return u8 ("Master: esperando audio");
+    const float diff = kMasterTargetDb - pk;
+    juce::String s = "Master: pico " + juce::String (pk, 1) + " dBFS";
+    if (std::fabs (diff) <= kMasterTolDb) s << u8 (" \xc2\xb7 en -6");
+    else s << (diff < 0 ? u8 (" \xc2\xb7 sobran ") : u8 (" \xc2\xb7 faltan ")) << juce::String (std::fabs (diff), 1) << " dB";
+    if (network->masterEstimated.load()) s << " (estimado)";
+    const int busy = network->peakBusy.load();
+    if (busy == 1) s << u8 (" \xc2\xb7 esperando que suene para ajustar");
+    else if (busy == 2) s << u8 (" \xc2\xb7 verificando");
+    return s;
+}
+
+void SateliteProcessor::masterTick()
+{
+    if (slotIndex < 0) return;
+    if (! isMain.load())
+    {
+        int me = slotIndex;
+        if (network->mainSlot.compare_exchange_strong (me, -1)) { network->masterPeakDb = -100.0f; network->peakBusy = 0; }
+        return;
+    }
+    int none = -1;
+    network->mainSlot.compare_exchange_strong (none, slotIndex);
+    if (network->mainSlot.load() != slotIndex)
+    {
+        lastMessage = u8 ("Ya hay otra instancia Main en la Red: esta no mide");
+        return;
+    }
+
+    // lo medido en el hilo de audio
+    int s1, n1, s2, n2;
+    const int ready = peakFifo.getNumReady();
+    peakFifo.prepareToRead (ready, s1, n1, s2, n2);
+    for (int k = 0; k < n1 + n2; ++k)
+    {
+        const auto& it = peakItems[(size_t) (k < n1 ? s1 + k : s2 + k - n1)];
+        if (it.stamp >= ignoreUntil) master.add (it.seg, it.peakDb);
+    }
+    peakFifo.finishedRead (n1 + n2);
+    const long long now = mainSamplesNow.load();
+
+    // la mezcla cambió (pedido, Analizar, una perilla): lo medido queda viejo hasta que se vuelva a escuchar
+    const auto ms = network->mixSerial.load();
+    if (ms != seenMixSerial)
+    {
+        seenMixSerial = ms;
+        master.markStale();
+        ignoreUntil = now + (long long) (0.3 * sr);
+    }
+
+    bool est = false;
+    const float pk = master.peak (&est);
+    network->masterPeakDb = pk;
+    network->masterEstimated = est && master.staleCount() > 0;
+    network->masterCoverage = master.coverage();
+    network->masterSongSeconds = master.seconds();
+
+    Network::PeakRequest rq;
+    if (network->takePeakRequest (seenPeakReq, rq))
+    {
+        peakPending = rq;
+        peakState = 1;
+        peakCorrections = 0;
+    }
+
+    const int heard = (int) master.diffs.size();
+    if (peakState == 1)
+    {
+        // hace falta: algo medido y, si la mezcla cambió, volver a escuchar al menos 2 s (lo demás se estima)
+        if (pk > -90.0f && (master.staleCount() == 0 || heard >= 20))
+            masterAdjust (false);
+    }
+    else if (peakState == 2)
+    {
+        // verificación: a los 1,5 s una primera mirada; la definitiva cuando se volvió a escuchar el tema completo
+        const bool full = master.staleCount() == 0 && master.freshCount() > 0;
+        if (full || (heard >= 15 && ! peakInterimDone))
+        {
+            const float after = master.peak();
+            const bool ok = std::fabs (after - kMasterTargetDb) <= kMasterTolDb;
+            if (! full) peakInterimDone = true;
+            if (ok && full)
+            {
+                network->postPeakReport (u8 ("Verificado en el tema completo: el master pica en ") + juce::String (after, 1)
+                                         + u8 (" dBFS (objetivo -6 \xc2\xb1 0,5)."), peakPending.requester);
+                peakState = 0;
+            }
+            else if (! ok && peakCorrections < 2)
+            {
+                network->postPeakReport (u8 ("El master qued\xc3\xb3 en ") + juce::String (after, 1) + u8 (" dBFS: corrijo."), peakPending.requester);
+                masterAdjust (true);
+            }
+            else if (! ok && full)
+            {
+                network->postPeakReport (u8 ("Ojo: el master qued\xc3\xb3 en ") + juce::String (after, 1)
+                                         + u8 (" dBFS y no llega a -6 (\xc2\xbfhay un limitador o compresor en el master antes del Main?)."), peakPending.requester);
+                peakState = 0;
+            }
+        }
+    }
+    network->peakBusy = peakState;
+}
+
+void SateliteProcessor::masterAdjust (bool correction)
+{
+    const float before = master.peak();
+    const float want = kMasterTargetDb - before;
+    auto chans = agentChannels();
+    const auto targets = peakTargets();
+    std::vector<const agent::Channel*> tg;
+    float lo = -1000.0f, hi = 1000.0f;
+    for (int s : targets)
+        for (auto& c : chans)
+            if (c.slot == s)
+            {
+                tg.push_back (&c);
+                lo = juce::jmax (lo, kFaderMin - c.param ("fader"));
+                hi = juce::jmin (hi, kFaderMax - c.param ("fader"));
+            }
+    if (tg.empty())
+    {
+        network->postPeakReport (u8 ("No hay canales para ajustar el master."), peakPending.requester);
+        peakState = 0;
+        return;
+    }
+    const float shift = juce::jlimit (lo, hi, want);
+    if (std::fabs (want) <= 0.2f)
+    {
+        network->postPeakReport (u8 ("Picos del master: ") + juce::String (before, 1) + u8 (" dBFS, ya est\xc3\xa1 en -6 (\xc2\xb1 0,2). No muevo nada."), peakPending.requester);
+        peakState = 0;
+        return;
+    }
+
+    Snapshot snap { u8 ("Picos del master a -6 dBFS"), peakPending.group, {} };
+    juce::StringArray lines;
+    for (auto* c : tg)
+    {
+        const float f0 = c->param ("fader"), f1 = f0 + shift;
+        snap.entries.push_back ({ c->slot, c->serial, { { "fader", f0 } } });
+        setParamOf (c->slot, "fader", f1, kOrigPeak);
+        lines.add (c->label() + ": fader " + juce::String (f0, 1) + u8 (" \xe2\x86\x92 ") + juce::String (f1, 1) + " dB");
+    }
+    network->pushSnapshot (std::move (snap));
+    master.shift (shift);      // todos los faders se movieron lo mismo: el master se mueve exactamente eso
+    master.markStale();        // y se verifica escuchando
+    ignoreUntil = mainSamplesNow.load() + (long long) (0.3 * sr);
+    if (correction) ++peakCorrections;
+    peakInterimDone = false;
+
+    juce::String rep;
+    rep << (correction ? u8 ("Correcci\xc3\xb3n de picos del master: ") : u8 ("Picos del master: "))
+        << juce::String (before, 1) << u8 (" \xe2\x86\x92 ") << juce::String (before + shift, 1) << " dBFS. "
+        << (tg.size() == 1 ? u8 ("Mov\xc3\xad ") : u8 ("Mov\xc3\xad todos los canales "))
+        << (shift > 0 ? "+" : "") << juce::String (shift, 1) << u8 (" dB con el fader de salida (el balance no cambia).");
+    if (std::fabs (shift - want) > 0.05f)
+        rep << u8 (" No pude mover los ") << juce::String (want, 1) << u8 (" dB completos: alg\xc3\xban fader lleg\xc3\xb3 a su l\xc3\xadmite.");
+    rep << "\n" << lines.joinIntoString ("\n");
+    network->postPeakReport (rep, peakPending.requester);
+    peakState = 2;
 }

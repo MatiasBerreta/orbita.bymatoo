@@ -260,6 +260,9 @@ public:
         return false;
     }
 
+    // Aviso del plugin en la charla (por ejemplo, el ajuste de picos del master)
+    void postInfo (const juce::String& s) { Line l; l.kind = Line::info; l.text = s; l.applied = false; add (std::move (l)); }
+
     // Nota para el próximo pedido a la API (resultado de una verificación, por ejemplo)
     void addNote (const juce::String& s) { pendingNote << s.trimEnd() << "\n"; }
 

@@ -27,6 +27,9 @@ SateliteEditor::SateliteEditor (SateliteProcessor& p)
 
     analyzeBtn.onClick = [this] { proc.startAnalyze(); };
     addAndMakeVisible (analyzeBtn);
+    peakBtn.setTooltip (juce::String::fromUTF8 ("Ajustar picos a -6: mueve todos los canales la misma cantidad para que el pico del master quede en -6 dBFS"));
+    peakBtn.onClick = [this] { proc.requestPeakAdjust (juce::String::fromUTF8 ("bot\xc3\xb3n")); };
+    addAndMakeVisible (peakBtn);
 
     auto addPage = [this] (const char* title, Page* page)
     {
@@ -110,6 +113,9 @@ void SateliteEditor::timerCallback()
         s = proc.lastMessage;
     if (proc.getSlot() < 0) s = "Red llena (64 instancias): esta instancia funciona sola";
     if (s != status) { status = s; repaint (statusArea); }
+    const auto m = proc.masterStatus();
+    if (m != masterText) { masterText = m; repaint (masterArea); }
+    peakBtn.setToggleState (proc.network->peakBusy.load() != 0, juce::dontSendNotification);
     analyzeBtn.setToggleState (proc.analyzeState.load() == SateliteProcessor::kMeasuring, juce::dontSendNotification);
     repaint (stripArea.withHeight (70));
 }
@@ -119,9 +125,11 @@ void SateliteEditor::resized()
     auto r = getLocalBounds().reduced (14);
     auto header = r.removeFromTop (44);
     header.removeFromLeft (190);   // logo
-    analyzeBtn.setBounds (header.removeFromRight (150).reduced (0, 4));
+    analyzeBtn.setBounds (header.removeFromRight (130).reduced (0, 4));
+    header.removeFromRight (8);
+    peakBtn.setBounds (header.removeFromRight (120).reduced (0, 4));
     header.removeFromRight (10);
-    nameEd.setBounds (header.removeFromLeft (200).reduced (0, 6));
+    nameEd.setBounds (header.removeFromLeft (180).reduced (0, 6));
     header.removeFromLeft (10);
     const int w = (header.getWidth() - 20) / 3;
     levelBox.setBounds (header.removeFromLeft (w - 40).reduced (0, 7));
@@ -132,7 +140,8 @@ void SateliteEditor::resized()
 
     r.removeFromTop (10);
     statusArea = r.removeFromBottom (24);
-    r.removeFromBottom (8);
+    masterArea = r.removeFromBottom (20);
+    r.removeFromBottom (6);
 
     stripArea = r.removeFromRight (170);
     r.removeFromRight (12);
@@ -176,6 +185,12 @@ void SateliteEditor::paint (juce::Graphics& g)
         g.drawText ("Corto plazo " + fmtLufs (proc.outLoudness.shortTerm.load()) + " LUFS", s, juce::Justification::centredLeft);
     }
 
+    if (masterText.isNotEmpty())
+    {
+        g.setColour (masterText.contains ("en -6") ? C::text : C::accent);
+        g.setFont (font (11.5f, true));
+        g.drawText (masterText, masterArea, juce::Justification::centredLeft);
+    }
     g.setColour (C::textDim);
     g.setFont (font (11.0f, false));
     g.drawText (status, statusArea, juce::Justification::centredLeft);

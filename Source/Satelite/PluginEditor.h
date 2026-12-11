@@ -28,6 +28,9 @@ private:
     juce::TextEditor nameEd;
     juce::ComboBox levelBox, typeBox, groupBox;
     juce::TextButton analyzeBtn { "ANALIZAR" };
+    juce::TextButton peakBtn { "PICOS A -6" };
+    juce::Rectangle<int> masterArea;
+    juce::String masterText;
 
     // pestañas
     juce::OwnedArray<juce::TextButton> tabs;
