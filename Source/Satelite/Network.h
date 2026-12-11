@@ -42,9 +42,10 @@ struct Slot
     std::atomic<float> faderDb { 0.0f }, trimDb { 0.0f };
     std::atomic<bool> muted { false };
 
-    // órdenes de otras instancias (la dueña las aplica en su hilo de mensajes)
-    std::atomic<float> cmdFaderDb { kNoCmd }, cmdTrimDb { kNoCmd };
-    std::atomic<int> cmdMute { -1 };
+    // órdenes de otras instancias: (id de parámetro, valor). La dueña las aplica en su hilo de mensajes.
+    std::mutex cmdMutex;
+    std::vector<std::pair<juce::String, float>> cmds;
+    std::atomic<int> numCmds { 0 };
 
     juce::String name;   // hilo de mensajes
 };
@@ -53,7 +54,8 @@ struct Slot
 struct Snapshot
 {
     juce::String label;
-    struct Entry { int slot; juce::uint32 serial; float faderDb, trimDb; };
+    juce::uint32 group = 0;   // las fotos con el mismo grupo (≠ 0) se deshacen juntas
+    struct Entry { int slot; juce::uint32 serial; std::vector<std::pair<juce::String, float>> values; };
     std::vector<Entry> entries;
 };
 
@@ -73,7 +75,7 @@ public:
                 s.serial.fetch_add (1);
                 s.activeLufs = -100.0f; s.shortTermOut = -100.0f; s.peakInDb = -100.0f; s.meterDb = -100.0f;
                 s.activeSeconds = 0.0f; s.faderDb = 0.0f; s.trimDb = 0.0f; s.muted = false;
-                s.cmdFaderDb = kNoCmd; s.cmdTrimDb = kNoCmd; s.cmdMute = -1;
+                { std::lock_guard<std::mutex> cl (s.cmdMutex); s.cmds.clear(); s.numCmds = 0; }
                 for (auto& b : s.spectrum) b.store (-100.0f);
                 s.lastAudioMs = 0.0;
                 s.used.store (true);
@@ -117,6 +119,29 @@ public:
         return partial;
     }
 
+    // ---------------------------------------------------------------- órdenes
+    void send (int i, const juce::String& paramId, float value)
+    {
+        if (i < 0 || i >= kMaxSlots) return;
+        auto& s = slots[(size_t) i];
+        std::lock_guard<std::mutex> lk (s.cmdMutex);
+        for (auto& c : s.cmds)
+            if (c.first == paramId) { c.second = value; return; }
+        s.cmds.push_back ({ paramId, value });
+        s.numCmds = (int) s.cmds.size();
+    }
+
+    std::vector<std::pair<juce::String, float>> takeCommands (int i)
+    {
+        auto& s = slots[(size_t) i];
+        std::vector<std::pair<juce::String, float>> v;
+        if (s.numCmds.load() == 0) return v;
+        std::lock_guard<std::mutex> lk (s.cmdMutex);
+        v.swap (s.cmds);
+        s.numCmds = 0;
+        return v;
+    }
+
     // ---------------------------------------------------------------- análisis global
     // Una instancia pide "Analizar": todas reinician su medición y aprenden. La coordinadora
     // espera a que todas tengan suficiente señal y después calcula el balance.
@@ -137,19 +162,27 @@ public:
     // Deshace el último cambio: deja órdenes con los valores anteriores. Devuelve la etiqueta.
     juce::String undo()
     {
-        std::lock_guard<std::mutex> lk (historyMutex);
-        if (history.empty()) return {};
-        auto s = std::move (history.back());
-        history.pop_back();
-        ++historyVersion;
-        for (auto& e : s.entries)
+        std::vector<Snapshot> undone;
         {
-            auto& sl = slots[(size_t) e.slot];
-            if (! sl.used.load() || sl.serial.load() != e.serial) continue;
-            sl.cmdFaderDb.store (e.faderDb);
-            sl.cmdTrimDb.store (e.trimDb);
+            std::lock_guard<std::mutex> lk (historyMutex);
+            if (history.empty()) return {};
+            const auto g = history.back().group;
+            do
+            {
+                undone.push_back (std::move (history.back()));
+                history.pop_back();
+            } while (g != 0 && ! history.empty() && history.back().group == g);
+            ++historyVersion;
         }
-        return s.label;
+        // de la más nueva a la más vieja: el último valor enviado es el más antiguo
+        for (auto& s : undone)
+            for (auto& e : s.entries)
+            {
+                auto& sl = slots[(size_t) e.slot];
+                if (! sl.used.load() || sl.serial.load() != e.serial) continue;
+                for (auto& v : e.values) send (e.slot, v.first, v.second);
+            }
+        return undone.back().label;
     }
 
     std::vector<juce::String> historyLabels()

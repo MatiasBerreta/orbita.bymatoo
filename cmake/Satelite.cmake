@@ -4,7 +4,9 @@
 
 set(SATELITE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Satelite/PluginProcessor.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Satelite/PluginEditor.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Satelite/PluginEditor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Satelite/Ui/Components.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Satelite/Ui/Pages.cpp)
 
 juce_add_plugin(SateliteByMatoo
     COMPANY_NAME "Matoo"
