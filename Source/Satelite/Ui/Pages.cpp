@@ -688,12 +688,12 @@ SpacePage::SpacePage (SateliteProcessor& p)
       rvSend (p.apvts, "rv_send", "ENVIO", dbf()), rvDecay (p.apvts, "rv_decay", "DECAY", [] (double v) { return juce::String (v, 2) + " s"; }),
       rvSize (p.apvts, "rv_size", "TAMANO", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
       rvDamp (p.apvts, "rv_damp", "AMORTIG.", hz()), rvPre (p.apvts, "rv_pre", "PRE-DELAY", ms()),
-      rvHp (p.apvts, "rv_hp", "SIN GRAVES", hz()), rvLp (p.apvts, "rv_lp", "SIN AGUDOS", hz()),
+      rvHp (p.apvts, "rv_hp", "HPF", hz()), rvLp (p.apvts, "rv_lp", "LPF", hz()),
       rvDuck (p.apvts, "rv_duck", "DUCKING", dbf()),
       rvWidth (p.apvts, "rv_width", "ANCHO", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
       dlSend (p.apvts, "dl_send", "ENVIO", dbf()),
       dlFb (p.apvts, "dl_fb", "REALIM.", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
-      dlHp (p.apvts, "dl_hp", "SIN GRAVES", hz()), dlLp (p.apvts, "dl_lp", "SIN AGUDOS", hz()), dlDuck (p.apvts, "dl_duck", "DUCKING", dbf())
+      dlHp (p.apvts, "dl_hp", "HPF", hz()), dlLp (p.apvts, "dl_lp", "LPF", hz()), dlDuck (p.apvts, "dl_duck", "DUCKING", dbf())
 {
     for (juce::Component* c : std::initializer_list<juce::Component*> { &rvOn, &dlOn, &dlPp, &preSync, &dlTime, &rvSend, &rvDecay, &rvSize, &rvDamp,
                                                                        &rvPre, &rvHp, &rvLp, &rvDuck, &rvWidth, &dlSend, &dlFb, &dlHp, &dlLp,
@@ -775,10 +775,10 @@ MixPage::MixPage (SateliteProcessor& p)
       rdOn (p.apvts, "rd_on", "RIDER"), secOn (p.apvts, "sec_on", "SECCIONES"), abBtn (p.apvts, "ab", "A/B: ORIGINAL"),
       refOn (p.apvts, "ref_on", "REFERENCIA (SIDECHAIN)"),
       rdTarget (p.apvts, "rd_target", "OBJETIVO", [] (double v) { return fmtDb (v); }), rdRange (p.apvts, "rd_range", "RANGO", dbf()),
-      rdSpeed (p.apvts, "rd_speed", "VELOCIDAD", ms()),
+      rdSpeed (p.apvts, "rd_speed", "VELOC.", ms()),
       secDrop (p.apvts, "sec_drop", "DROP", [] (double v) { return fmtDb (v); }),
       secBreak (p.apvts, "sec_break", "BREAK", [] (double v) { return fmtDb (v); }),
-      secSpace (p.apvts, "sec_space", "ESPACIO BREAK", [] (double v) { return fmtDb (v); }),
+      secSpace (p.apvts, "sec_space", "ESP. BREAK", [] (double v) { return fmtDb (v); }),
       outGain (p.apvts, "out_gain", "SALIDA", [] (double v) { return fmtDb (v); })
 {
     for (juce::Component* c : std::initializer_list<juce::Component*> { &rdOn, &secOn, &abBtn, &refOn, &rdTarget, &rdRange, &rdSpeed, &secDrop,
