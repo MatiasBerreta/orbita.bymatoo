@@ -35,6 +35,15 @@ RedPage::RedPage (SateliteProcessor& p)
     addAndMakeVisible (undoBtn);
     addAndMakeVisible (strengthKnob);
     rebuildRows();
+    askBox.setTextToShowWhenEmpty ("Pedido: bajale un poco al hat, subi el lead en el drop...", C::textDim);
+    askBox.setFont (font (13.0f, false));
+    askBox.setColour (juce::TextEditor::backgroundColourId, C::bg);
+    askBox.setColour (juce::TextEditor::textColourId, C::text);
+    askBox.setColour (juce::TextEditor::outlineColourId, C::grid);
+    askBox.onReturnKey = [this] { ask(); };
+    askBtn.onClick = [this] { ask(); };
+    addAndMakeVisible (askBox);
+    addAndMakeVisible (askBtn);
 }
 
 void RedPage::rebuildRows()
@@ -66,10 +75,27 @@ void RedPage::refresh()
     for (auto* r : rows) r->refresh();
 }
 
+void RedPage::ask()
+{
+    const auto text = askBox.getText().trim();
+    if (text.isEmpty()) return;
+    askReply = proc.runCommand (text);
+    askBox.clear();
+    rebuildRows();
+    repaint();
+}
+
 void RedPage::resized()
 {
     auto r = getLocalBounds();
     footer = r.removeFromBottom (86);
+    askArea = r.removeFromBottom (58).reduced (12, 6);
+    {
+        auto a = askArea.removeFromTop (26);
+        askBtn.setBounds (a.removeFromRight (90));
+        a.removeFromRight (8);
+        askBox.setBounds (a);
+    }
     view.setBounds (r.reduced (4));
     auto f = footer.reduced (12, 10);
     strengthKnob.setBounds (f.removeFromLeft (70));
@@ -88,6 +114,10 @@ void RedPage::paint (juce::Graphics& g)
     panel (g, getLocalBounds().toFloat());
     g.setColour (C::grid);
     g.drawHorizontalLine (footer.getY(), (float) footer.getX() + 10.0f, (float) footer.getRight() - 10.0f);
+    g.setColour (askReply.startsWith ("No ") ? C::warn : C::accent);
+    g.setFont (font (11.0f));
+    g.drawFittedText (askReply.isEmpty() ? juce::String ("Pedile cambios en castellano: \"baja un poco el hat\", \"subi el lead en el drop\", \"mutea las voces\".")
+                                         : askReply, askArea.withTrimmedTop (2), juce::Justification::centredLeft, 2);
     g.setColour (C::textDim);
     g.setFont (font (10.5f, false));
     g.drawFittedText ("Controla el volumen de cualquier canal o bus desde aca. El balance respeta tu mezcla segun la fuerza "
@@ -737,6 +767,130 @@ void SpacePage::paint (juce::Graphics& g)
     g.drawFittedText ("Los retornos se suman dentro de la pista (antes del fader). Sin graves desde el envio: la cola no ensucia el low end. "
                       "El ducking baja las colas mientras la pista suena y las abre en los huecos.",
                       info, juce::Justification::topLeft, 3);
+}
+
+//==============================================================================
+MixPage::MixPage (SateliteProcessor& p)
+    : proc (p),
+      rdOn (p.apvts, "rd_on", "RIDER"), secOn (p.apvts, "sec_on", "SECCIONES"), abBtn (p.apvts, "ab", "A/B: ORIGINAL"),
+      refOn (p.apvts, "ref_on", "REFERENCIA (SIDECHAIN)"),
+      rdTarget (p.apvts, "rd_target", "OBJETIVO", [] (double v) { return fmtDb (v); }), rdRange (p.apvts, "rd_range", "RANGO", dbf()),
+      rdSpeed (p.apvts, "rd_speed", "VELOCIDAD", ms()),
+      secDrop (p.apvts, "sec_drop", "DROP", [] (double v) { return fmtDb (v); }),
+      secBreak (p.apvts, "sec_break", "BREAK", [] (double v) { return fmtDb (v); }),
+      secSpace (p.apvts, "sec_space", "ESPACIO BREAK", [] (double v) { return fmtDb (v); }),
+      outGain (p.apvts, "out_gain", "SALIDA", [] (double v) { return fmtDb (v); })
+{
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &rdOn, &secOn, &abBtn, &refOn, &rdTarget, &rdRange, &rdSpeed, &secDrop,
+                                                                       &secBreak, &secSpace, &outGain, &autoBtn, &matchBtn })
+        addAndMakeVisible (c);
+    autoBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoMix, "Auto mezcla: " + proc.getInstanceName()); };
+    matchBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoRef, "Igualar tono a la referencia: " + proc.getInstanceName()); };
+}
+
+void MixPage::resized()
+{
+    auto r = getLocalBounds().reduced (12);
+    auto top = r.removeFromTop (22);
+    autoBtn.setBounds (top.removeFromRight (90));
+    r.removeFromTop (6);
+    const int kw = 62;
+    auto row = r.removeFromTop (118);
+    rdArea = row.removeFromLeft (row.getWidth() / 2 - 6);
+    row.removeFromLeft (12);
+    secArea = row;
+    {
+        auto a = rdArea;
+        auto head = a.removeFromTop (24);
+        rdOn.setBounds (head.removeFromLeft (90));
+        rdMeter = head.removeFromRight (150).reduced (0, 6);
+        a.removeFromTop (4);
+        KnobRow::layout (a, { &rdTarget, &rdRange, &rdSpeed }, kw);
+        auto b = secArea;
+        auto h2 = b.removeFromTop (24);
+        secOn.setBounds (h2.removeFromLeft (110));
+        secInfo = h2.reduced (8, 0);
+        b.removeFromTop (4);
+        KnobRow::layout (b, { &secDrop, &secBreak, &secSpace }, kw);
+    }
+    r.removeFromTop (8);
+    auto row2 = r;
+    outArea = row2.removeFromLeft (row2.getWidth() / 2 - 6);
+    row2.removeFromLeft (12);
+    refArea = row2;
+    {
+        auto a = outArea;
+        auto head = a.removeFromTop (24);
+        abBtn.setBounds (head.removeFromLeft (140));
+        abInfo = head.reduced (8, 0);
+        a.removeFromTop (4);
+        outGain.setBounds (a.removeFromLeft (kw).removeFromTop (86));
+        auto b = refArea;
+        auto h2 = b.removeFromTop (24);
+        refOn.setBounds (h2.removeFromLeft (190));
+        matchBtn.setBounds (h2.removeFromRight (120));
+        b.removeFromTop (6);
+        refGraph = b.removeFromTop (juce::jmin (130, b.getHeight()));
+    }
+}
+
+void MixPage::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds().toFloat(), "MEZCLA");
+    g.setFont (font (10.0f));
+    if (! rdMeter.isEmpty())
+    {
+        const float d = proc.mix.riderNow.load();
+        g.setColour (C::bg);
+        g.fillRoundedRectangle (rdMeter.toFloat(), 3.0f);
+        const float cx = (float) rdMeter.getCentreX(), x = cx + juce::jlimit (-1.0f, 1.0f, d / 12.0f) * rdMeter.getWidth() * 0.5f;
+        g.setColour (C::accent);
+        g.fillRoundedRectangle (juce::Rectangle<float> (juce::jmin (cx, x), (float) rdMeter.getY(), std::fabs (x - cx), (float) rdMeter.getHeight()), 3.0f);
+        g.setColour (C::text);
+        g.drawText ("RIDE " + fmtDb (d), rdMeter, juce::Justification::centred);
+    }
+    const int sec = proc.mix.section.load();
+    g.setColour (C::textDim);
+    g.setFont (font (11.0f));
+    g.drawText (juce::String ("ahora: ") + (sec == MixModule::kSecDrop ? "DROP (con kick)" : sec == MixModule::kSecBreak ? "BREAK / INTRO (sin kick)" : "sin kick en la Red")
+                    + "  " + fmtDb (proc.mix.sectionGainNow.load()),
+                secInfo, juce::Justification::centredLeft);
+    g.drawText ("igualado " + fmtDb (proc.mix.abMatchDb.load()) + (proc.mix.abOn() ? "  (escuchando el original)" : ""), abInfo, juce::Justification::centredLeft);
+    const float pk = (float) satelite::dsp::linToDb (proc.mix.prePeak.load());
+    auto outText = outArea.withTrimmedTop (34).withTrimmedLeft (80);
+    g.drawFittedText ("Pico antes de la salida: " + (pk > -99.0f ? juce::String (pk, 1) + " dBFS" : juce::String ("-")) +
+                      ". En el mix bus el automatico deja los picos cerca de -6 dBFS (headroom para el master). "
+                      "El A/B compara contra el original al mismo loudness.", outText, juce::Justification::topLeft, 5);
+
+    // referencia: diferencia de tono por octava
+    if (! refGraph.isEmpty())
+    {
+        g.setColour (C::bg);
+        g.fillRoundedRectangle (refGraph.toFloat(), 4.0f);
+        std::array<float, SateliteProcessor::kRefBands> d {};
+        const bool ok = proc.referenceDiff (d);
+        const int nb = SateliteProcessor::kRefBands;
+        const float bw = refGraph.getWidth() / (float) nb, cy = (float) refGraph.getCentreY(), half = refGraph.getHeight() * 0.5f - 14.0f;
+        g.setColour (C::grid);
+        g.drawHorizontalLine ((int) cy, (float) refGraph.getX(), (float) refGraph.getRight());
+        for (int b = 0; b < nb; ++b)
+        {
+            const float v = ok ? juce::jlimit (-6.0f, 6.0f, d[(size_t) b]) : 0.0f;
+            const float x = refGraph.getX() + b * bw + 4.0f, h = v / 6.0f * half;
+            g.setColour (v >= 0.0f ? C::accent : C::accent2);
+            g.fillRect (juce::Rectangle<float> (x, h >= 0.0f ? cy - h : cy, bw - 8.0f, std::fabs (h)));
+            g.setColour (C::textDim);
+            g.setFont (font (9.0f));
+            const double lo = SateliteProcessor::refBandLo (b);
+            g.drawText (lo >= 1000.0 ? juce::String (lo / 1000.0, 0) + "k" : juce::String (juce::roundToInt (lo)), juce::Rectangle<float> (x - 4.0f, (float) refGraph.getBottom() - 13.0f, bw, 12.0f), juce::Justification::centred);
+        }
+        g.setColour (C::textDim);
+        g.setFont (font (10.0f));
+        g.drawText (ok ? "arriba: la referencia tiene mas (dB por octava, alineado en medios)" : "conecta la referencia al sidechain y dale play",
+                    refGraph.withHeight (14).translated (6, 2), juce::Justification::centredLeft);
+    }
+    g.setColour (C::grid);
+    g.drawHorizontalLine (outArea.getY() - 4, (float) outArea.getX(), (float) refArea.getRight());
 }
 
 //==============================================================================

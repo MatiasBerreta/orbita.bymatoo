@@ -608,6 +608,114 @@ int main()
         CHECK (get (pd, "rv_send") > get (v, "rv_send") && get (pd, "rv_decay") > get (v, "rv_decay") && get (pd, "rv_lp") < get (v, "rv_lp") + 0.1f,
                "auto espacio: el pad va al fondo (mas envio, mas cola, mas oscuro)");
     }
+    //==========================================================================
+    std::printf ("Mezcla: rider, salida, A/B igualado, secciones, headroom, pedidos en texto\n");
+    {
+        using namespace satelite;
+        auto p = makeProc ("MixTest", 0xff888888);
+        auto rmsOf = [] (const std::vector<float>& v, size_t a, size_t b) { double e = 0; for (size_t i = a; i < b; ++i) e += v[i] * (double) v[i]; return 10 * std::log10 (e / (double) (b - a) + 1e-20); };
+        auto runL = [&] (SateliteProcessor& q, std::function<float (long)> gen, long total, std::vector<float>* in = nullptr)
+        {
+            std::vector<float> out;
+            juce::AudioBuffer<float> b (2, kBlock);
+            for (long t0 = 0; t0 < total; t0 += kBlock)
+            {
+                for (int i = 0; i < kBlock; ++i) { const float v = gen (t0 + i); b.setSample (0, i, v); b.setSample (1, i, v); if (in) in->push_back (v); }
+                q.processBlock (b, midi);
+                for (int i = 0; i < kBlock; ++i) out.push_back (b.getSample (0, i));
+                if ((t0 / kBlock) % 6 == 0) q.tick();
+            }
+            return out;
+        };
+        // rider: frases que alternan -20 y -8 dBFS cada 2 s
+        setP (*p, "rd_on", 1.0f); setP (*p, "rd_range", 6.0f); setP (*p, "rd_speed", 200.0f); setP (*p, "rd_target", 0.0f);
+        {
+            const long seg = (long) (2 * kSr);
+            auto gen = [seg] (long t) { const double a = ((t / seg) % 2 == 0) ? 0.1 : 0.4; return (float) (a * std::sin (2 * juce::MathConstants<double>::pi * 300.0 * t / kSr)); };
+            std::vector<float> in;
+            auto out = runL (*p, gen, seg * 10, &in);
+            const size_t a0 = (size_t) (seg * 8 + seg / 2), a1 = (size_t) (seg * 9), b0 = (size_t) (seg * 9 + seg / 2), b1 = (size_t) (seg * 10);
+            const double inDiff = rmsOf (in, b0, b1) - rmsOf (in, a0, a1), outDiff = rmsOf (out, b0, b1) - rmsOf (out, a0, a1);
+            CHECK (outDiff < inDiff - 6.0, "rider: salto de %.1f dB queda en %.1f dB", inDiff, outDiff);
+        }
+        setP (*p, "rd_on", 0.0f);
+        runL (*p, [] (long) { return 0.0f; }, 4096);
+        // salida
+        setP (*p, "out_gain", -6.0f);
+        {
+            auto out = runL (*p, [] (long) { return 0.5f; }, (long) kSr);
+            CHECK (std::fabs (out.back() - 0.5f * juce::Decibels::decibelsToGain (-6.0f)) < 1e-3f, "salida -6 dB (%.3f)", out.back());
+        }
+        setP (*p, "out_gain", 0.0f);
+        // A/B: el proceso suena 6 dB más fuerte (trim); el original se iguala
+        setP (*p, "trim", 6.0f);
+        {
+            juce::Random rng (3);
+            auto noise = [&rng] (long) { return (float) (0.1 * (rng.nextFloat() * 2 - 1)); };
+            for (int k = 0; k < 12; ++k) { runL (*p, noise, (long) (0.5 * kSr)); p->tick(); }
+            CHECK (std::fabs (p->mix.abMatchDb.load() - 6.0f) < 0.7f, "A/B: el procesado suena +%.1f dB (trim +6)", p->mix.abMatchDb.load());
+            const auto procOut = runL (*p, noise, (long) kSr);
+            setP (*p, "ab", 1.0f);
+            const auto abOut = runL (*p, noise, (long) kSr);
+            const double d = rmsOf (abOut, abOut.size() / 2, abOut.size()) - rmsOf (procOut, procOut.size() / 2, procOut.size());
+            CHECK (std::fabs (d) < 0.8, "A/B: el original suena al mismo loudness (%.2f dB)", d);
+            setP (*p, "ab", 0.0f);
+        }
+        setP (*p, "trim", 0.0f);
+        // headroom del mix bus: picos a -6 dBFS
+        p->setType (kMixBus);
+        p->tick();
+        p->mix.resetMeasurement();
+        runL (*p, [] (long t) { return (float) (0.25 * std::sin (2 * juce::MathConstants<double>::pi * 100.0 * t / kSr)); }, (long) kSr);
+        p->runAuto (SateliteProcessor::kAutoMix, "t");
+        CHECK (std::fabs (p->getParam ("out_gain") - 6.0f) < 0.3f, "mix bus: salida +%.1f dB para picos en -6 dBFS", p->getParam ("out_gain"));
+    }
+    {
+        // secciones y pedidos en texto con 3 instancias
+        using namespace satelite;
+        auto kick = makeProc ("Kick", 0xffff0000);
+        auto lead = makeProc ("Lead", 0xff00ffff);
+        auto hat = makeProc ("Hat", 0xffffff00);
+        Source ks { Source::Kick, -6.0f }, ls { Source::Lead, -12.0f };
+        juce::AudioBuffer<float> b (2, kBlock);
+        long long t = 0;
+        auto play = [&] (int blocks, bool kickOn)
+        {
+            for (int k = 0; k < blocks; ++k, t += kBlock)
+            {
+                if (kickOn) ks.render (b, t); else b.clear();
+                kick->processBlock (b, midi);
+                ls.render (b, t); lead->processBlock (b, midi);
+                b.clear(); hat->processBlock (b, midi);
+                if (k % 6 == 0) { kick->tick(); lead->tick(); hat->tick(); }
+            }
+        };
+        setP (*lead, "sec_on", 1.0f); setP (*lead, "sec_drop", 3.0f); setP (*lead, "sec_break", -4.0f);
+        play (260, true);
+        CHECK (lead->mix.section.load() == MixModule::kSecDrop, "seccion: con kick = drop");
+        CHECK (std::fabs (lead->mix.sectionGainNow.load() - 3.0f) < 0.1f, "lead en el drop: %+.1f dB", lead->mix.sectionGainNow.load());
+        play (600, false);
+        CHECK (lead->mix.section.load() == MixModule::kSecBreak, "seccion: sin kick = break");
+        CHECK (std::fabs (lead->mix.sectionGainNow.load() + 4.0f) < 0.1f, "lead en el break: %+.1f dB", lead->mix.sectionGainNow.load());
+
+        // pedidos
+        const float hatF = hat->getParam ("fader");
+        auto r1 = kick->runCommand (juce::String::fromUTF8 ("Bajá un poco el hat"));
+        hat->tick();
+        CHECK (std::fabs (hat->getParam ("fader") - (hatF - 2.0f)) < 0.05f, "pedido 'baja un poco el hat': %s", r1.toRawUTF8());
+        setP (*lead, "sec_drop", 0.0f); lead->tick();
+        auto r2 = kick->runCommand (juce::String::fromUTF8 ("subí el lead 3 dB en el drop"));
+        lead->tick();
+        CHECK (std::fabs (lead->getParam ("sec_drop") - 3.0f) < 0.05f && lead->getParam ("sec_on") > 0.5f, "pedido 'subi el lead 3 dB en el drop': %s", r2.toRawUTF8());
+        auto r3 = kick->runCommand (juce::String::fromUTF8 ("¡muteá el kick!"));
+        CHECK (kick->getParam ("mute") > 0.5f, "pedido 'mutea el kick': %s", r3.toRawUTF8());
+        kick->undoLast(); kick->tick();
+        CHECK (kick->getParam ("mute") < 0.5f, "deshacer el pedido desmutea");
+        auto r4 = kick->runCommand ("subi el violin");
+        CHECK (r4.startsWith ("No"), "pedido sin destino: %s", r4.toRawUTF8());
+        kick->undoLast(); lead->tick();
+        CHECK (std::fabs (lead->getParam ("sec_drop")) < 0.05f, "deshacer devuelve el drop del lead a 0");
+    }
     {
         // anti-choque: voz (manda) y pad en la misma zona
         auto voz = makeProc ("Vocal", 0xffffffff);

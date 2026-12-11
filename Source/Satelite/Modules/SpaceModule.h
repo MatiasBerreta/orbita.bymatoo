@@ -92,6 +92,7 @@ public:
         env = 0.0; duckGain = 1.0;
         timeSmooth = 1.0 - std::exp (-1.0 / (0.08 * sr));
         sizeNow = -1.0;
+        offNow = 1.0; offSmooth = 1.0 - std::exp (-1.0 / (0.5 * sr));
     }
 
     void process (float* const* x, int numCh, int n, double bpm)
@@ -108,6 +109,7 @@ public:
         updateDelay (beat);
 
         const double rvG = dsp::dbToLin (rvSend()), dlG = dsp::dbToLin (dlSend());
+        const double offT = dsp::dbToLin (sendOffsetDb.load());   // secciones: más espacio en el break
         const double rvDuckDb = rvDuck(), dlDuckDb = dlDuck();
         const double fb = dlFb() / 100.0;
         const bool pp = dlPp.on();
@@ -118,6 +120,7 @@ public:
         for (int i = 0; i < n; ++i)
         {
             rvAmt += fade * (rT - rvAmt); dlAmt += fade * (dT - dlAmt);
+            offNow += offSmooth * (offT - offNow);
             const float inL = x[0][i], inR = numCh > 1 ? x[1][i] : inL;
 
             // ducking de colas: el seco empuja, los huecos abren (umbral relativo al nivel de trabajo -18 LUFS)
@@ -156,7 +159,7 @@ public:
                 const double m = 0.5 * (wl + wr), s = 0.5 * (wl - wr) * w;
                 wl = m + s; wr = m - s;
                 const double dg = dsp::dbToLin (-rvDuckDb * k);
-                const double gg = rvG * rvAmt * dg;
+                const double gg = rvG * rvAmt * dg * offNow;
                 outL += wl * gg; outR += wr * gg;
                 minDuck = std::fmin (minDuck, -rvDuckDb * k);
             }
@@ -178,7 +181,7 @@ public:
                 if (++dlW >= dlLen) dlW = 0;
                 const double fl0 = dlLpF[2].process (dlHpF[2].process ((float) tl)), fr0 = dlLpF[3].process (dlHpF[3].process ((float) tr));
                 const double dg = dsp::dbToLin (-dlDuckDb * k);
-                const double gg = dlG * dlAmt * dg;
+                const double gg = dlG * dlAmt * dg * offNow;
                 outL += fl0 * gg; outR += fr0 * gg;
                 minDuck = std::fmin (minDuck, -dlDuckDb * k);
             }
@@ -240,6 +243,7 @@ public:
     }
 
     std::atomic<float> duckNow { 0.0f };
+    std::atomic<float> sendOffsetDb { 0.0f };   // lo fija el módulo de secciones
     std::atomic<float> delayMs { 0.0f }, preDelayMs { 0.0f };
 
 private:
@@ -347,6 +351,6 @@ private:
     std::array<float, 6> lastRv {};
     std::array<float, 2> lastDl {};
     double sr = 48000.0, fade = 0.001, rvAmt = 0.0, dlAmt = 0.0, dampCoef = 0.5, sizeNow = -1.0;
-    double envAtt = 0.9, envRel = 0.99, env = 0.0, duckGain = 1.0, timeSmooth = 0.001;
+    double envAtt = 0.9, envRel = 0.99, env = 0.0, duckGain = 1.0, timeSmooth = 0.001, offNow = 1.0, offSmooth = 0.001;
 };
 } // namespace satelite

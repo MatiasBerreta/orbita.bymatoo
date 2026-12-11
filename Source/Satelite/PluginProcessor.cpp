@@ -32,6 +32,8 @@ SateliteProcessor::SateliteProcessor()
     color.attach (apvts);
     stereo.attach (apvts);
     space.attach (apvts);
+    mix.attach (apvts);
+    refOn.attach (apvts, "ref_on");
     low.attach (apvts);
 
     apvts.state.setProperty ("name", "SATELITE", nullptr);
@@ -79,6 +81,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SateliteProcessor::createLay
     ColorModule::addParams (l);
     StereoModule::addParams (l);
     SpaceModule::addParams (l);
+    MixModule::addParams (l);
     LowModule::addParams (l);
     return l;
 }
@@ -109,6 +112,8 @@ void SateliteProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     color.prepare (sr, samplesPerBlock);
     stereo.prepare (sr, samplesPerBlock);
     space.prepare (sr, samplesPerBlock);
+    mix.prepare (sr, samplesPerBlock);
+    refAnalyzer.prepare (sr);
     low.prepare (sr, samplesPerBlock);
     inGain.reset (sr, 0.02);
     outGain.reset (sr, 0.02);
@@ -193,6 +198,8 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         activeSeconds.store (activeSeconds.load() + (float) (n / sr));
     }
 
+    mix.storeDry (main.getArrayOfReadPointers(), numCh, n);   // original para el A/B
+
     // ---- 1 ENTRADA: trim + polaridad (rampa que pasa por cero sin clicks)
     inGain.setTargetValue (juce::Decibels::decibelsToGain (trim()) * (pol.on() ? -1.0f : 1.0f));
     applyRamp (inGain, x, numCh, n);
@@ -226,8 +233,21 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         low.process (x, numCh, n, sc, scCh, host, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex, cachedType.load());
     }
 
+    // ---- 9a RIDER de volumen (antes del espacio: la reverb no sube y baja con el rider)
+    mix.processRider (x, numCh, n);
+
     // ---- 8 ESPACIO: reverb y delay internos (retorno sumado antes del fader, como un envío post-fader)
     space.process (x, numCh, n, host.bpm);
+
+    // ---- 9b SALIDA: headroom, volumen por sección y A/B con loudness igualado
+    mix.processOut (x, numCh, n);
+
+    // referencia por sidechain (solo se mide)
+    if (refOn.on() && getBusCount (true) > 1 && getBus (true, 1)->isEnabled())
+    {
+        auto scBuf = getBusBuffer (buffer, true, 1);
+        if (scBuf.getNumChannels() > 0) refAnalyzer.push (scBuf.getArrayOfReadPointers(), juce::jmin (2, scBuf.getNumChannels()), n);
+    }
 
     // ---- FADER + mute
     outGain.setTargetValue (faderToGain (fader()) * (mute.on() ? 0.0f : 1.0f));
@@ -315,6 +335,7 @@ void SateliteProcessor::resetMeasurement()
     clean.gate.resetHistogram();
     low.resetLearning();
     stereo.resetLearning();
+    mix.resetMeasurement();
 }
 
 void SateliteProcessor::applyCommands()
@@ -342,6 +363,9 @@ void SateliteProcessor::publish()
     s.faderDb = fader();
     s.trimDb = trim();
     s.muted = mute.on();
+    s.secDropDb = getParam ("sec_drop");
+    s.secBreakDb = getParam ("sec_break");
+    s.secOn = getParam ("sec_on") > 0.5f;
 
     // espectro de salida estimado: entrada (después del trim) + respuesta de la cadena + fader
     if (analyzer.numFrames() > 0)
@@ -392,6 +416,10 @@ void SateliteProcessor::runAuto (int modules, const juce::String& label, juce::u
         for (auto& c : StereoModule::autoSettings (ctx, stereo, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex)) all.push_back (c);
     if (modules & kAutoSpace)
         for (auto& c : SpaceModule::autoSettings (ctx)) all.push_back (c);
+    if (modules & kAutoMix)
+        for (auto& c : MixModule::autoSettings (ctx, mix)) all.push_back (c);
+    if ((modules & kAutoRef) && refOn.on())
+        for (auto& c : referenceMatch()) all.push_back (c);
     if (modules & kAutoLow)
         for (auto& c : LowModule::autoSettings (ctx, low, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex)) all.push_back (c);
 
@@ -427,7 +455,38 @@ void SateliteProcessor::tick()
     }
 
     analyzer.update();
+    if (refOn.on()) refAnalyzer.update();
     applyCommands();
+
+    // secciones: con kick sonando = drop, sin kick = intro/break (con 1 s de confirmación)
+    {
+        int cand = MixModule::kSecNone;
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        for (int j : network->usedSlots())
+        {
+            auto& sl = network->slot (j);
+            const int ty = sl.type.load();
+            if ((ty == kKick || ty == kDrumsKick) && now - sl.lastAudioMs.load() < 3000.0)
+            {
+                const int c = sl.meterDb.load() > -50.0f ? MixModule::kSecDrop : MixModule::kSecBreak;
+                if (cand != MixModule::kSecDrop) cand = c;   // con varios kicks, alcanza con que uno suene
+            }
+        }
+        if (cand != sectionCandidate) { sectionCandidate = cand; sectionTicks = 0; }
+        else if (++sectionTicks >= 15 || cand == MixModule::kSecNone) mix.section.store (cand);
+        space.sendOffsetDb.store (mix.spaceOffsetDb());
+    }
+
+    // A/B: mide cuánto más fuerte suena el proceso que el original (congelado mientras se escucha el original)
+    if (! mix.abOn() && ! mute.on() && fader() > kFaderMin + 0.5f)
+    {
+        const float outSt = outLoudness.shortTerm.load(), inSt = inLoudness.shortTerm.load();
+        if (outSt > -70.0f && inSt > -70.0f)
+        {
+            const float target = juce::jlimit (-24.0f, 24.0f, (outSt - fader()) - inSt);
+            mix.abMatchDb.store (mix.abMatchDb.load() + 0.3f * (target - mix.abMatchDb.load()));
+        }
+    }
     eq.updateUnmask (*network, slotIndex, getType(), analyzer);
     eq.updateResonances (analyzer);
     cachedType.store (getType());
@@ -592,3 +651,84 @@ void SateliteProcessor::setStateInformation (const void* data, int sizeInBytes)
 juce::AudioProcessorEditor* SateliteProcessor::createEditor() { return new SateliteEditor (*this); }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new SateliteProcessor(); }
+
+//==============================================================================
+bool SateliteProcessor::referenceDiff (std::array<float, kRefBands>& diff) const
+{
+    if (refAnalyzer.numFrames() < 20 || analyzer.numFrames() < 20) return false;
+    std::array<double, kRefBands> r {}, m {};
+    for (int b = 0; b < kRefBands; ++b)
+    {
+        const double lo = refBandLo (b), hi = lo * 2.0;
+        r[(size_t) b] = refAnalyzer.bandDb (lo, hi, true);
+        m[(size_t) b] = analyzer.bandDb (lo, hi, true) + 20.0 * std::log10 (juce::jmax (1.0e-6, chainMagnitude (std::sqrt (lo * hi))));
+    }
+    // solo el tono: las dos curvas se alinean en los medios (250 Hz a 4 kHz)
+    double dr = 0.0, dm = 0.0;
+    for (int b = 3; b <= 6; ++b) { dr += r[(size_t) b]; dm += m[(size_t) b]; }
+    const double off = (dr - dm) / 4.0;
+    for (int b = 0; b < kRefBands; ++b) diff[(size_t) b] = (float) (r[(size_t) b] - m[(size_t) b] - off);
+    return true;
+}
+
+Changes SateliteProcessor::referenceMatch() const
+{
+    Changes ch;
+    std::array<float, kRefBands> d {};
+    if (! referenceDiff (d)) return ch;
+    // mitad de la diferencia, como mucho ±3 dB: acerca el tono sin copiar la referencia
+    const float low = juce::jlimit (-3.0f, 3.0f, 0.5f * (d[0] + d[1] + d[2]) / 3.0f);
+    const float high = juce::jlimit (-3.0f, 3.0f, 0.5f * (d[7] + d[8]) / 2.0f);
+    ch.push_back ({ "eq_on", 1.0f });
+    ch.push_back ({ EqModule::bandId (0, "on"), 1.0f });
+    ch.push_back ({ EqModule::bandId (0, "shape"), 0.0f });
+    ch.push_back ({ EqModule::bandId (0, "freq"), 120.0f });
+    ch.push_back ({ EqModule::bandId (0, "gain"), low });
+    ch.push_back ({ EqModule::bandId (0, "q"), 0.7f });
+    ch.push_back ({ EqModule::bandId (0, "ms"), 0.0f });
+    ch.push_back ({ EqModule::bandId (0, "dyn"), 0.0f });
+    ch.push_back ({ EqModule::bandId (3, "on"), 1.0f });
+    ch.push_back ({ EqModule::bandId (3, "shape"), 2.0f });
+    ch.push_back ({ EqModule::bandId (3, "freq"), 8000.0f });
+    ch.push_back ({ EqModule::bandId (3, "gain"), high });
+    ch.push_back ({ EqModule::bandId (3, "q"), 0.7f });
+    ch.push_back ({ EqModule::bandId (3, "ms"), 0.0f });
+    ch.push_back ({ EqModule::bandId (3, "dyn"), 0.0f });
+    return ch;
+}
+
+juce::String SateliteProcessor::runCommand (const juce::String& text)
+{
+    auto current = [this] (int s, const juce::String& id) -> float
+    {
+        if (s == slotIndex) return getParam (id);
+        auto& sl = network->slot (s);
+        if (id == "fader") return sl.faderDb.load();
+        if (id == "sec_drop") return sl.secDropDb.load();
+        if (id == "sec_break") return sl.secBreakDb.load();
+        return 0.0f;
+    };
+    const auto res = assistant::parse (text, *network, current);
+    if (res.actions.empty()) { lastMessage = res.reply; return res.reply; }
+
+    // foto para deshacer (los valores de antes de cada instancia tocada)
+    Snapshot snap { "Pedido: " + text, 0, {} };
+    for (auto& a : res.actions)
+    {
+        Snapshot::Entry* e = nullptr;
+        for (auto& x : snap.entries) if (x.slot == a.slot) e = &x;
+        if (e == nullptr)
+        {
+            snap.entries.push_back ({ a.slot, network->slot (a.slot).serial.load(), {} });
+            e = &snap.entries.back();
+        }
+        const float old = a.id == "mute" ? (a.slot == slotIndex ? getParam ("mute") : (network->slot (a.slot).muted.load() ? 1.0f : 0.0f))
+                        : a.id == "sec_on" ? (a.slot == slotIndex ? getParam ("sec_on") : (network->slot (a.slot).secOn.load() ? 1.0f : 0.0f))
+                                           : current (a.slot, a.id);
+        e->values.push_back ({ a.id, old });
+    }
+    network->pushSnapshot (std::move (snap));
+    for (auto& a : res.actions) setParamOf (a.slot, a.id, a.value);
+    lastMessage = res.reply;
+    return res.reply;
+}
