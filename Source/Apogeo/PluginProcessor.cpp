@@ -209,6 +209,7 @@ void ApogeoProcessor::autoLoudnessStep()
         loudMaxShortTerm = -100.0f;
         cleanDriveCap = 18.0f;
         driveHistory.clear();
+        stTrail.fill (1000.0f);
         loudAutoState.store (1);
     }
 
@@ -247,11 +248,6 @@ void ApogeoProcessor::autoLoudnessStep()
         return;
     }
 
-    loudMaxShortTerm = juce::jmax (st, loudMaxShortTerm - 0.05f);
-    if (st < loudMaxShortTerm - 1.5f)
-        return;   // fuera de la parte fuerte (intro, break, entrada al drop): no se toca el empuje
-                  // (si se subiera en el break, al volver el drop se pasaría)
-
     // el corto plazo es un promedio de 3 s: los cambios recientes todavía no se ven del todo.
     // Se predice dónde va a quedar para no pasarse del objetivo.
     while (! driveHistory.empty() && now - driveHistory.front().first > 3000.0)
@@ -259,6 +255,15 @@ void ApogeoProcessor::autoLoudnessStep()
     float pending = 0.0f;
     for (auto& h : driveHistory)
         pending += h.second * (float) (1.0 - (now - h.first) / 3000.0);
+    loudMaxShortTerm = juce::jmax (st + pending, loudMaxShortTerm - 0.05f);
+    if (st + pending < loudMaxShortTerm - 1.5f)
+        return;   // fuera de la parte fuerte (intro, break, entrada al drop): no se toca el empuje
+                  // (si se subiera en el break, al volver el drop se pasaría)
+
+    // ¿el corto plazo "asentado" (sin contar los cambios propios) sigue subiendo? -> vuelta de un break
+    stTrail[(size_t) stPos] = st + pending;
+    stPos = (stPos + 1) % (int) stTrail.size();
+    const bool stRising = st + pending > *std::min_element (stTrail.begin(), stTrail.end()) + 1.0f;
     const float err = getTargetLufs() - (st + pending);
     if (std::fabs (err) < 0.3f)
     {
@@ -270,9 +275,12 @@ void ApogeoProcessor::autoLoudnessStep()
     if (step > 0.0f)
     {
         // cerca de los límites sube de a poco; en el límite suave (o en el tope limpio) no sube más
+        // la reducción crece casi 1:1 con el empuje y varía de golpe a golpe: se usa la mitad del margen
         const float room = juce::jmin (kLimiterSoftDb - lim3, kClipSoftDb - clip3);
-        const float next = juce::jmin (cleanDriveCap, cur + juce::jmin (step, juce::jmax (0.2f, room)));
-        if (room <= 0.0f || next <= cur + 0.05f)
+        if (stRising)
+            return;   // el corto plazo todavía está subiendo (vuelta de un break): esperar a que se asiente
+        const float next = juce::jmin (cleanDriveCap, cur + juce::jmin (step, 0.5f * room));
+        if (room < 0.3f || next <= cur + 0.05f)
         {
             loudAutoState.store (4);   // no llega al objetivo sin distorsionar: se queda acá
             return;

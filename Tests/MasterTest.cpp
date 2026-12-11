@@ -29,7 +29,7 @@ struct Song
 
     // estado
     double sr = 48000.0, kp = 0, bp = 0, pp = 0, vp = 0, vib = 0;
-    float hlp = 0, vlp1 = 0, vlp2 = 0;
+    float hlp = 0, hlp2 = 0, vlp1 = 0, vlp2 = 0;
     juce::Random rng { 11 };
     long long t = 0;
     float gain = 1.0f;
@@ -63,7 +63,8 @@ struct Song
 
         const float n = rng.nextFloat() * 2.0f - 1.0f;
         hlp += 0.5f * (n - hlp);
-        const double h = (step == 2 || (style >= 4 && step % 2 == 1)) ? hats * (n - hlp) * std::exp (-six * 60.0) : 0.0;
+        hlp2 += 0.45f * ((n - hlp) - hlp2);   // hats reales: sin contenido por arriba de ~16 kHz
+        const double h = (step == 2 || (style >= 4 && step % 2 == 1)) ? hats * 1.6 * hlp2 * std::exp (-six * 60.0) : 0.0;
 
         pp += 2.0 * pi * 220.0 / sr;
         const double padL = pad * (std::sin (pp) + 0.5 * std::sin (pp * 1.5 + 0.3) + 0.25 * std::sin (pp * 3.01));
