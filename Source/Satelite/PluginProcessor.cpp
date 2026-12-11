@@ -1740,7 +1740,7 @@ void SateliteProcessor::masterTick()
         peakCorrections = 0;
     }
 
-    const int heard = (int) master.diffs.size();
+    const int heard = (int) master.diffs.size();   // tramos vueltos a escuchar desde el último cambio
     if (peakState == 1)
     {
         // hace falta: algo medido y, si la mezcla cambió, volver a escuchar al menos 2 s (lo demás se estima)
@@ -1749,25 +1749,25 @@ void SateliteProcessor::masterTick()
     }
     else if (peakState == 2)
     {
-        // verificación: a los 1,5 s una primera mirada; la definitiva cuando se volvió a escuchar el tema completo
+        // verificación: cuando se volvió a escuchar el tema completo (con medio tema la estimación puede engañar
+        // y corregir de más; así no puede oscilar)
         const bool full = master.staleCount() == 0 && master.freshCount() > 0;
-        if (full || (heard >= 15 && ! peakInterimDone))
+        if (full)
         {
             const float after = master.peak();
             const bool ok = std::fabs (after - kMasterTargetDb) <= kMasterTolDb;
-            if (! full) peakInterimDone = true;
-            if (ok && full)
+            if (ok)
             {
                 network->postPeakReport (u8 ("Verificado en el tema completo: el master pica en ") + juce::String (after, 1)
                                          + u8 (" dBFS (objetivo -6 \xc2\xb1 0,5)."), peakPending.requester);
                 peakState = 0;
             }
-            else if (! ok && peakCorrections < 2)
+            else if (peakCorrections < 2)
             {
                 network->postPeakReport (u8 ("El master qued\xc3\xb3 en ") + juce::String (after, 1) + u8 (" dBFS: corrijo."), peakPending.requester);
                 masterAdjust (true);
             }
-            else if (! ok && full)
+            else
             {
                 network->postPeakReport (u8 ("Ojo: el master qued\xc3\xb3 en ") + juce::String (after, 1)
                                          + u8 (" dBFS y no llega a -6 (\xc2\xbfhay un limitador o compresor en el master antes del Main?)."), peakPending.requester);
