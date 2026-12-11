@@ -384,7 +384,7 @@ int main()
             auto r = runSig (sine (100.0, 0.5), 200);
             const double h1 = level (r.second, 100.0), h2 = level (r.second, 200.0);
             CHECK (h2 - h1 > -40.0, "valvula: 2do armonico a %.1f dB (calidez)", h2 - h1);
-            double mean = 0; for (float x : r.second) mean += x; mean /= (double) r.second.size();
+            double mean = 0; for (size_t i = 0; i < 24000; ++i) mean += r.second[i]; mean /= 24000.0;   // 50 ciclos exactos de 100 Hz
             CHECK (std::fabs (mean) < 0.002, "valvula: sin continua (%.4f)", mean);
         }
         // aliasing: 7 kHz con drive alto, la ADAA mantiene el alias en 3*7k-48k (=27 kHz -> 21 kHz) bajo
