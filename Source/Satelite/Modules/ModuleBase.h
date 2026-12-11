@@ -82,7 +82,7 @@ struct AutoContext
     int type = kOtro, level = kCanal, group = kNinguno;
     double sampleRate = 48000.0, bpm = 0.0;
     const dsp::Analyzer* analyzer = nullptr;   // espectro de entrada (después del trim)
-    float activeLufs = -100.0f, peakDb = -100.0f;
+    float activeLufs = -100.0f, peakDb = -100.0f, trimDb = 0.0f;   // peakDb: pico de entrada antes del trim
     float noiseP10 = -200.0f, levelP90 = -200.0f;   // niveles de 10 ms
     juce::AudioProcessorValueTreeState* state = nullptr;
 

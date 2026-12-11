@@ -3,6 +3,7 @@
 #include "../Source/Satelite/PluginProcessor.h"
 #include "../Source/Satelite/PluginEditor.h"
 #include <cstdio>
+using satelite::EqModule;
 
 static int failures = 0;
 #define CHECK(cond, ...)                                              \
@@ -153,8 +154,7 @@ int main()
     }
 
     //==========================================================================
-    std::printf ("Limpieza: filtros y gate
-");
+    std::printf ("Limpieza: filtros y gate\n");
     {
         auto p = makeProc ("Filtro", 0xff888888);
         setP (*p, "hpf_on", 1.0f); setP (*p, "hpf_freq", 200.0f); setP (*p, "hpf_slope", 1.0f);
@@ -198,6 +198,99 @@ int main()
         }
         const double tail = 20 * std::log10 (tailRms / tailN + 1e-12);
         CHECK (tail < -85.0, "gate: el ruido entre golpes baja a %.1f dBFS", tail);
+    }
+
+    //==========================================================================
+    std::printf ("EQ: campana, M/S, dinamica, anti-choque y resonancias\n");
+    {
+        auto p = makeProc ("EqTest", 0xff888888);
+        // tono estéreo: mismo (mono) o en contrafase (solo Side)
+        auto toneDb = [&] (double hz, double amp, bool antiPhase)
+        {
+            juce::AudioBuffer<float> b (2, kBlock);
+            double ph = 0.0, peak = 0.0;
+            for (int k = 0; k < 80; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    ph += 2 * juce::MathConstants<double>::pi * hz / kSr;
+                    const float v = (float) (amp * std::sin (ph));
+                    b.setSample (0, i, v); b.setSample (1, i, antiPhase ? -v : v);
+                }
+                p->processBlock (b, midi);
+                if (k > 60) peak = juce::jmax (peak, (double) b.getMagnitude (0, 0, kBlock));
+            }
+            return 20.0 * std::log10 (peak / amp);
+        };
+        setP (*p, "eq1_on", 1.0f); setP (*p, "eq1_shape", 1.0f); setP (*p, "eq1_freq", 1000.0f);
+        setP (*p, "eq1_gain", 6.0f); setP (*p, "eq1_q", 1.0f);
+        const double g1k = toneDb (1000.0, 0.25, false), g100 = toneDb (100.0, 0.25, false);
+        CHECK (std::fabs (g1k - 6.0) < 0.2, "campana +6 dB en 1 kHz (%.2f)", g1k);
+        CHECK (std::fabs (g100) < 0.5, "campana: 100 Hz casi intacto (%.2f)", g100);
+
+        setP (*p, "eq1_ms", 2.0f); setP (*p, "eq1_gain", -12.0f);   // solo Side
+        const double mono = toneDb (1000.0, 0.25, false), side = toneDb (1000.0, 0.25, true);
+        CHECK (std::fabs (mono) < 0.2 && std::fabs (side + 12.0) < 0.3, "M/S: corte en Side no toca el mono (%.2f / %.2f)", mono, side);
+
+        setP (*p, "eq1_ms", 0.0f); setP (*p, "eq1_gain", -6.0f); setP (*p, "eq1_dyn", 1.0f); setP (*p, "eq1_thr", -25.0f);
+        const double quiet = toneDb (1000.0, 0.01, false), loud = toneDb (1000.0, 0.5, false);
+        CHECK (std::fabs (quiet) < 0.5, "EQ dinamica: senal baja sin corte (%.2f)", quiet);
+        CHECK (loud < -5.0, "EQ dinamica: senal fuerte cortada (%.2f)", loud);
+        setP (*p, "eq1_on", 0.0f);
+
+        // resonancia en 3 kHz sobre ruido
+        setP (*p, "res_on", 1.0f); setP (*p, "res_depth", 6.0f);
+        juce::AudioBuffer<float> b (2, kBlock);
+        juce::Random rng (5);
+        double ph = 0.0;
+        for (int k = 0; k < 200; ++k)
+        {
+            for (int i = 0; i < kBlock; ++i)
+            {
+                ph += 2 * juce::MathConstants<double>::pi * 3000.0 / kSr;
+                const float v = 0.05f * (rng.nextFloat() * 2 - 1) + 0.2f * (float) std::sin (ph);
+                b.setSample (0, i, v); b.setSample (1, i, v);
+            }
+            p->processBlock (b, midi);
+            if (k % 8 == 0) p->tick();
+        }
+        bool found = false;
+        for (int r = 0; r < EqModule::kNumRes; ++r)
+            if (std::fabs (p->eq.resFreq[(size_t) r].load() / 3000.0f - 1.0f) < 0.05f && p->eq.resGainNow (r) < -1.0f) found = true;
+        CHECK (found, "supresor de resonancias encuentra y corta 3 kHz");
+        setP (*p, "res_on", 0.0f);
+    }
+    {
+        // anti-choque: voz (manda) y pad en la misma zona
+        auto voz = makeProc ("Vocal", 0xffffffff);
+        auto pad = makeProc ("Pad", 0xff444444);
+        setP (*pad, "unmask_on", 1.0f); setP (*pad, "unmask_amt", 4.0f);
+        juce::AudioBuffer<float> bv (2, kBlock), bp (2, kBlock);
+        juce::Random rng (9);
+        double ph = 0.0;
+        auto run = [&] (int blocks, bool vozOn)
+        {
+            for (int k = 0; k < blocks; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    ph += 2 * juce::MathConstants<double>::pi * 1000.0 / kSr;
+                    const float tone = (float) std::sin (ph) * 0.2f, n = 0.02f * (rng.nextFloat() * 2 - 1);
+                    bv.setSample (0, i, vozOn ? tone + n : 0.0f); bv.setSample (1, i, vozOn ? tone + n : 0.0f);
+                    bp.setSample (0, i, tone * 0.8f + n); bp.setSample (1, i, tone * 0.8f + n);
+                }
+                voz->processBlock (bv, midi);
+                pad->processBlock (bp, midi);
+                if (k % 6 == 0) { voz->tick(); pad->tick(); }
+            }
+        };
+        run (300, true);
+        const bool hit = pad->eq.unmaskWith == voz->getSlot() && std::fabs (std::log2 (pad->eq.unmaskFreq.load() / 1000.0f)) < 0.3f;
+        CHECK (hit, "anti-choque: el pad detecta a la voz en %.0f Hz", pad->eq.unmaskFreq.load());
+        CHECK (pad->eq.unmaskGainNow() < -2.0f, "anti-choque: corta mientras la voz suena (%.1f dB)", pad->eq.unmaskGainNow());
+        run (120, false);
+        CHECK (pad->eq.unmaskGainNow() > -0.5f, "anti-choque: suelta cuando la voz calla (%.1f dB)", pad->eq.unmaskGainNow());
+        CHECK (voz->eq.unmaskWith < 0, "la voz (mas prioridad) no se corta");
     }
 
     //==========================================================================
