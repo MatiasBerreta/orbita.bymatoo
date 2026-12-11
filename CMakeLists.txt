@@ -77,3 +77,7 @@ if(ORB_BUILD_TESTS)
         JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="APOGEO.BYMATOO" JucePlugin_VersionString="0.1.0")
     target_link_libraries(UISnapshot PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 endif()
+
+#==============================================================================
+# SATELITE.BYMATOO - mezcla (Etapa 2): ver cmake/Satelite.cmake
+include(cmake/Satelite.cmake)

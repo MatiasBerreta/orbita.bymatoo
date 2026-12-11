@@ -1,0 +1,60 @@
+name: Build SATELITE (Windows VST3)
+
+on:
+  push:
+    branches: [main, satelite]
+    paths:
+      - "Source/Satelite/**"
+      - "Tests/SateliteTest.cpp"
+      - "cmake/Satelite.cmake"
+      - "CMakeLists.txt"
+      - ".github/workflows/satelite.yml"
+  workflow_dispatch:
+
+jobs:
+  satelite:
+    name: SATELITE Windows x64 VST3
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (CMake + MSVC)
+        run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DORB_BUILD_TESTS=ON
+
+      - name: Build SATELITE
+        run: cmake --build build --config Release --parallel --target SateliteByMatoo_VST3 SateliteTest
+
+      - name: Tests (Red, gain staging, balance, DSP) + capturas
+        shell: bash
+        run: |
+          mkdir -p snapshots && cd snapshots
+          ../build/SateliteTest_artefacts/Release/SateliteTest.exe
+
+      - name: Upload UI snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: satelite-ui-snapshots
+          path: snapshots/*.png
+
+      - name: Validate with pluginval (strictness 10)
+        shell: bash
+        run: |
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip
+          7z x -y pluginval.zip > /dev/null
+          ./pluginval.exe --strictness-level 10 --verbose --validate "build/SateliteByMatoo_artefacts/Release/VST3/SATELITE_BYMATOO.vst3"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -Recurse build/SateliteByMatoo_artefacts/Release/VST3/SATELITE_BYMATOO.vst3 dist/
+          Copy-Item docs/SATELITE-INSTALAR.txt dist/INSTALAR-SATELITE.txt
+          Compress-Archive -Path dist/* -DestinationPath SATELITE.BYMATOO-Windows-VST3.zip -Force
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: SATELITE.BYMATOO-Windows-VST3
+          path: dist/

@@ -1,0 +1,255 @@
+// Tests de SATELITE: DSP de la instancia, Red entre instancias, gain staging, balance y deshacer.
+// Al final guarda capturas PNG de la interfaz con varias instancias en la Red.
+#include "../Source/Satelite/PluginProcessor.h"
+#include "../Source/Satelite/PluginEditor.h"
+#include <cstdio>
+
+static int failures = 0;
+#define CHECK(cond, ...)                                              \
+    do {                                                              \
+        if (cond) std::printf ("  ok    " __VA_ARGS__);               \
+        else { std::printf ("  FALLA " __VA_ARGS__); ++failures; }    \
+        std::printf ("\n");                                           \
+    } while (0)
+
+static constexpr double kSr = 48000.0;
+static constexpr int kBlock = 512;
+
+static void pump (int ms) { juce::MessageManager::getInstance()->runDispatchLoopUntil (ms); }
+
+static void snap (juce::Component& c, const juce::String& name)
+{
+    auto img = c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+    juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile (name);
+    f.deleteFile();
+    juce::FileOutputStream os (f);
+    juce::PNGImageFormat().writeImageToStream (img, os);
+    std::printf ("  captura %s\n", f.getFullPathName().toRawUTF8());
+}
+
+static std::unique_ptr<SateliteProcessor> makeProc (const juce::String& trackName, juce::uint32 colour)
+{
+    auto p = std::make_unique<SateliteProcessor>();
+    p->setPlayConfigDetails (2, 2, kSr, kBlock);
+    p->prepareToPlay (kSr, kBlock);
+    juce::AudioProcessor::TrackProperties tp;
+    tp.name = trackName;
+    tp.colour = juce::Colour (colour);
+    p->updateTrackProperties (tp);
+    p->tick();
+    return p;
+}
+
+static void setP (SateliteProcessor& p, const char* id, float v)
+{
+    auto* prm = p.apvts.getParameter (id);
+    prm->setValueNotifyingHost (prm->convertTo0to1 (v));
+}
+
+// Fuentes sintéticas de un tema psy a 140 BPM
+struct Source
+{
+    enum Kind { Kick, Bass, Hat, Lead, Pad } kind;
+    float gainDb;
+    double phase = 0.0;
+    juce::Random rng { 11 };
+    float lp = 0.0f;
+
+    void render (juce::AudioBuffer<float>& b, long long t0)
+    {
+        const double beat = 60.0 / 140.0, pi = juce::MathConstants<double>::pi;
+        const float g = juce::Decibels::decibelsToGain (gainDb);
+        for (int i = 0; i < b.getNumSamples(); ++i)
+        {
+            const double ts = (double) (t0 + i) / kSr;
+            const double inBeat = std::fmod (ts, beat), six = std::fmod (ts, beat / 4.0);
+            const int step = (int) (inBeat / (beat / 4.0));
+            double l = 0.0, r = 0.0;
+            switch (kind)
+            {
+                case Kick: { phase += 2 * pi * (45.0 + 105.0 * std::exp (-inBeat * 30.0)) / kSr; l = r = std::sin (phase) * std::exp (-inBeat * 7.0); break; }
+                case Bass: { phase += 2 * pi * 55.0 / kSr; l = r = (step == 0 ? 0.0 : std::exp (-six * 18.0)) * std::tanh (2.0 * std::sin (phase)); break; }
+                case Hat:  { const float n = rng.nextFloat() * 2 - 1; lp += 0.5f * (n - lp); l = r = (step == 2 ? std::exp (-six * 60.0) : 0.0) * (n - lp); break; }
+                case Lead: { phase += 2 * pi * 440.0 / kSr; l = std::sin (phase) * 0.6; r = std::sin (phase * 1.002) * 0.6; break; }
+                case Pad:  { phase += 2 * pi * 220.0 / kSr; l = 0.4 * std::sin (phase); r = 0.4 * std::sin (phase * 1.004); break; }
+            }
+            b.setSample (0, i, (float) (l * g));
+            b.setSample (1, i, (float) (r * g));
+        }
+    }
+};
+
+int main()
+{
+    juce::ScopedJuceInitialiser_GUI init;
+    juce::MidiBuffer midi;
+
+    //==========================================================================
+    std::printf ("Balance (función pura)\n");
+    {
+        using namespace satelite;
+        std::vector<BalanceEntry> e (3);
+        e[0].id = 0; e[0].type = kKick;   e[0].activeLufs = -10.0f;
+        e[1].id = 1; e[1].type = kBajo;   e[1].activeLufs = -10.0f;
+        e[2].id = 2; e[2].type = kHatPerc; e[2].activeLufs = -10.0f;
+        BalanceSettings bs; bs.strength = 1.0f;
+        computeBalance (e, bs);
+        CHECK (std::fabs (e[0].newFaderDb - 1.5f) < 0.01f, "kick +1.5 dB (%.2f)", e[0].newFaderDb);
+        CHECK (std::fabs (e[1].newFaderDb) < 0.01f, "bajo queda en 0 (%.2f)", e[1].newFaderDb);
+        CHECK (std::fabs (e[2].newFaderDb + 6.0f) < 0.01f, "hat limitado a -6 dB por pasada (%.2f)", e[2].newFaderDb);
+
+        bs.strength = 0.0f;
+        computeBalance (e, bs);
+        CHECK (! e[0].changed && ! e[1].changed && ! e[2].changed, "fuerza 0 no toca nada");
+
+        // canales de un grupo con su bus: se comparan entre ellos, no con el resto
+        std::vector<BalanceEntry> g (3);
+        g[0].id = 0; g[0].level = kBus;   g[0].type = kDrums;    g[0].activeLufs = -12.0f;
+        g[1].id = 1; g[1].level = kCanal; g[1].type = kClapSnare; g[1].group = kGDrums; g[1].activeLufs = -12.0f;
+        g[2].id = 2; g[2].level = kCanal; g[2].type = kHatPerc;   g[2].group = kGDrums; g[2].activeLufs = -12.0f;
+        bs.strength = 1.0f;
+        computeBalance (g, bs);
+        CHECK (! g[0].changed, "bus solo en su conjunto: no se mueve");
+        CHECK (std::fabs ((g[1].newFaderDb - g[2].newFaderDb) - 6.0f) < 0.01f, "clap vs hat dentro del grupo: 6 dB (pasada limitada)");
+
+        CHECK (std::fabs (gainStagingTrim (-30.0f, -20.0f) - 12.0f) < 0.01f, "gain staging +12 dB a -18 LUFS");
+        CHECK (std::fabs (gainStagingTrim (-30.0f, -8.0f) - 2.0f) < 0.01f, "gain staging frenado por el pico (-6 dBFS)");
+        CHECK (guessType ("Kick 2") == kKick && guessType ("SUB BASS") == kBajo && guessType ("Hi Hat") == kHatPerc
+               && guessType ("Lead Acid") == kLead && guessType ("Vocal Chop") == kVoz && guessType ("Drums") == kDrums,
+               "tipo adivinado por el nombre de la pista");
+    }
+
+    //==========================================================================
+    std::printf ("DSP de una instancia\n");
+    {
+        auto p = makeProc ("Test", 0xffff8800);
+        CHECK (p->getLatencySamples() == 0, "latencia 0");
+        juce::AudioBuffer<float> b (2, kBlock);
+        auto run = [&] (float v)
+        {
+            for (int k = 0; k < 20; ++k) { for (int ch = 0; ch < 2; ++ch) juce::FloatVectorOperations::fill (b.getWritePointer (ch), v, kBlock); p->processBlock (b, midi); }
+            return b.getSample (0, kBlock - 1);
+        };
+        CHECK (std::fabs (run (0.5f) - 0.5f) < 1e-5f, "unitario por defecto");
+        setP (*p, "fader", -6.0f);
+        CHECK (std::fabs (run (0.5f) - 0.5f * juce::Decibels::decibelsToGain (-6.0f)) < 1e-4f, "fader -6 dB");
+        setP (*p, "pol", 1.0f);
+        CHECK (run (0.5f) < 0.0f, "polaridad invertida");
+        setP (*p, "mute", 1.0f);
+        CHECK (std::fabs (run (0.5f)) < 1e-6f, "mute");
+        setP (*p, "mute", 0.0f); setP (*p, "pol", 0.0f); setP (*p, "fader", -48.0f);
+        CHECK (std::fabs (run (0.5f)) < 1e-6f, "fader al minimo = -inf");
+
+        // rampa sin saltos al invertir polaridad a mitad de bloque
+        setP (*p, "fader", 0.0f);
+        run (0.5f);
+        setP (*p, "pol", 1.0f);
+        for (int ch = 0; ch < 2; ++ch) juce::FloatVectorOperations::fill (b.getWritePointer (ch), 0.5f, kBlock);
+        p->processBlock (b, midi);
+        float maxJump = 0.0f;
+        for (int i = 1; i < kBlock; ++i) maxJump = juce::jmax (maxJump, std::fabs (b.getSample (0, i) - b.getSample (0, i - 1)));
+        CHECK (maxJump < 0.01f, "cambio de polaridad con rampa (salto max %.4f)", maxJump);
+        CHECK (p->getType() == satelite::kOtro, "nombre 'Test' no adivina tipo");
+    }
+
+    //==========================================================================
+    std::printf ("Red: 5 instancias, Analizar, balance y deshacer\n");
+    {
+        std::vector<std::unique_ptr<SateliteProcessor>> procs;
+        std::vector<Source> srcs;
+        procs.push_back (makeProc ("Kick", 0xffff5468)); srcs.push_back ({ Source::Kick, -4.0f });
+        procs.push_back (makeProc ("Bass", 0xffffb547)); srcs.push_back ({ Source::Bass, -2.0f });
+        procs.push_back (makeProc ("Hi Hat", 0xff5be38a)); srcs.push_back ({ Source::Hat, -6.0f });
+        procs.push_back (makeProc ("Lead Acid", 0xff7b8cff)); srcs.push_back ({ Source::Lead, -8.0f });
+        procs.push_back (makeProc ("Pad Atmo", 0xff3ee6cf)); srcs.push_back ({ Source::Pad, -3.0f });
+
+        CHECK (procs[0]->network->usedSlots().size() == 5, "5 instancias en la Red");
+        CHECK (procs[0]->getType() == satelite::kKick && procs[1]->getType() == satelite::kBajo
+               && procs[2]->getType() == satelite::kHatPerc, "tipos tomados del nombre de la pista");
+
+        // control remoto: desde el kick bajo el hat 3 dB
+        const int hatSlot = procs[0]->network->findByName ("hat");
+        CHECK (hatSlot == procs[2]->getSlot(), "buscar instancia por nombre ('hat')");
+        procs[0]->setFaderOf (hatSlot, -3.0f);
+        procs[2]->tick();
+        CHECK (std::fabs (procs[2]->getParam ("fader") + 3.0f) < 0.05f, "fader remoto aplicado en la otra instancia");
+        procs[0]->setFaderOf (hatSlot, 0.0f);
+        procs[2]->tick();
+
+        procs[0]->startAnalyze();
+        for (auto& p : procs) p->tick();
+        CHECK (procs[3]->analyzeState.load() == SateliteProcessor::kMeasuring, "Analizar llega a todas las instancias");
+
+        juce::AudioBuffer<float> b (2, kBlock);
+        long long t = 0;
+        const int blocks = (int) (10.0 * kSr / kBlock);
+        for (int k = 0; k < blocks; ++k, t += kBlock)
+        {
+            for (size_t i = 0; i < procs.size(); ++i) { srcs[i].render (b, t); procs[i]->processBlock (b, midi); }
+            if (k % 20 == 0) for (auto& p : procs) p->tick();
+        }
+        juce::Thread::sleep (2100);
+        for (int rep = 0; rep < 3; ++rep) for (auto& p : procs) p->tick();
+
+        CHECK (procs[0]->analyzeState.load() == SateliteProcessor::kDone && procs[4]->analyzeState.load() == SateliteProcessor::kDone,
+               "analisis terminado en todas");
+
+        std::printf ("  %-10s %8s %8s %8s %8s %10s\n", "pista", "activo", "trim", "fader", "salida", "rel kick");
+        const float kickOut = procs[0]->inLoudness.integrated.load() + procs[0]->getParam ("trim") + procs[0]->getParam ("fader");
+        bool trimsOk = true;
+        for (auto& p : procs)
+        {
+            const float act = p->inLoudness.integrated.load(), tr = p->getParam ("trim"), fd = p->getParam ("fader");
+            const float out = act + tr + fd;
+            std::printf ("  %-10s %8.1f %8.1f %8.1f %8.1f %10.1f\n", p->getInstanceName().toRawUTF8(), act, tr, fd, out, out - kickOut);
+            const float staged = act + tr;
+            const float pk = satk::gainToDb (p->inPeakMax.load()) + tr;
+            if (! (std::fabs (staged + 18.0f) < 0.3f || std::fabs (pk + 6.0f) < 0.3f)) trimsOk = false;
+        }
+        CHECK (trimsOk, "gain staging: cada entrada a -18 LUFS o pico -6 dBFS");
+
+        auto relErr = [&] (int i, float target)
+        {
+            const float out0 = procs[0]->inLoudness.integrated.load() + procs[0]->getParam ("trim") + procs[0]->getParam ("fader");
+            const float out = procs[(size_t) i]->inLoudness.integrated.load() + procs[(size_t) i]->getParam ("trim") + procs[(size_t) i]->getParam ("fader");
+            return std::fabs ((out - out0) - target);
+        };
+        const float before = std::fabs ((-2.0f) - (-4.0f) - (-1.5f));   // aprox. del error inicial del bajo
+        juce::ignoreUnused (before);
+
+        // segunda pasada de balance (fuerza 100 %) para llegar al objetivo
+        setP (*procs[0], "bal_strength", 100.0f);
+        procs[0]->balanceNow();
+        for (auto& p : procs) p->tick();
+        CHECK (relErr (1, -1.5f) < 0.6f, "bajo a -1.5 LU del kick (error %.2f)", relErr (1, -1.5f));
+        CHECK (relErr (3, -4.0f) < 0.6f, "lead a -4 LU del kick (error %.2f)", relErr (3, -4.0f));
+        CHECK (relErr (4, -10.0f) < 0.6f, "pad a -10 LU del kick (error %.2f)", relErr (4, -10.0f));
+
+        const auto labels = procs[0]->network->historyLabels();
+        CHECK (labels.size() >= 2, "historial con %d cambios", (int) labels.size());
+
+        // deshacer el último balance
+        const float leadBefore = procs[3]->getParam ("fader");
+        procs[1]->undoLast();
+        for (auto& p : procs) p->tick();
+        const float leadAfter = procs[3]->getParam ("fader");
+        CHECK (std::fabs (leadAfter - leadBefore) > 0.05f, "deshacer revierte el balance (lead %.1f -> %.1f)", leadBefore, leadAfter);
+
+        // capturas
+        std::unique_ptr<juce::AudioProcessorEditor> ed (procs[0]->createEditor());
+        for (int k = 0; k < 40; ++k, t += kBlock)
+            for (size_t i = 0; i < procs.size(); ++i) { srcs[i].render (b, t); procs[i]->processBlock (b, midi); }
+        for (auto& p : procs) p->tick();
+        pump (300);
+        snap (*ed, "satelite_red.png");
+        if (auto* se = dynamic_cast<SateliteEditor*> (ed.get())) { se->showTab (1); pump (200); snap (*ed, "satelite_entrada.png"); }
+        ed.reset();
+
+        // borrar una instancia libera su lugar
+        procs.pop_back();
+        CHECK (procs[0]->network->usedSlots().size() == 4, "al borrar una instancia sale de la Red");
+    }
+
+    std::printf (failures == 0 ? "\nTODO OK\n" : "\n%d FALLAS\n", failures);
+    return failures == 0 ? 0 : 1;
+}

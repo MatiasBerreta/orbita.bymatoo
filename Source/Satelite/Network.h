@@ -1,0 +1,171 @@
+#pragma once
+
+// La Red: memoria compartida por todas las instancias de SATELITE dentro del proceso de Ableton.
+// Lugares fijos con valores atómicos: el hilo de audio nunca espera ni pide memoria.
+
+#include <juce_core/juce_core.h>
+#include <juce_events/juce_events.h>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <mutex>
+#include <vector>
+#include "Roles.h"
+
+namespace satelite
+{
+constexpr int kMaxSlots = 64;
+constexpr int kBands = 32;           // bandas de espectro (tercios de octava aprox., 25 Hz .. 20 kHz)
+constexpr float kNoCmd = -1000.0f;   // "sin orden pendiente"
+
+inline float bandCentreHz (int b) { return 25.0f * std::pow (2.0f, (float) b * (std::log2 (20000.0f / 25.0f) / (float) (kBands - 1))); }
+
+struct Slot
+{
+    std::atomic<bool> used { false };
+    std::atomic<juce::uint32> serial { 0 };          // cambia cada vez que el lugar se reasigna
+
+    // identidad (el nombre solo se toca desde el hilo de mensajes)
+    std::atomic<int> level { kCanal }, type { kOtro }, group { kNinguno };
+    std::atomic<juce::uint32> colour { 0xff3ee6cf };
+
+    // medición
+    std::atomic<float> activeLufs { -100.0f };   // loudness activo de entrada (integrado con gating)
+    std::atomic<float> shortTermOut { -100.0f }; // corto plazo a la salida
+    std::atomic<float> peakInDb { -100.0f };     // pico máximo de entrada desde el último análisis
+    std::atomic<float> meterDb { -100.0f };      // medidor de salida con caída (para las tiras remotas)
+    std::atomic<float> activeSeconds { 0.0f };   // segundos con señal desde el último análisis
+    std::array<std::atomic<float>, kBands> spectrum {};   // dB por banda (promedio, salida)
+    std::atomic<double> lastAudioMs { 0.0 };     // último bloque de audio procesado
+
+    // parámetros publicados
+    std::atomic<float> faderDb { 0.0f }, trimDb { 0.0f };
+    std::atomic<bool> muted { false };
+
+    // órdenes de otras instancias (la dueña las aplica en su hilo de mensajes)
+    std::atomic<float> cmdFaderDb { kNoCmd }, cmdTrimDb { kNoCmd };
+    std::atomic<int> cmdMute { -1 };
+
+    juce::String name;   // hilo de mensajes
+};
+
+// Foto de los parámetros tocados por un cambio automático, para deshacerlo.
+struct Snapshot
+{
+    juce::String label;
+    struct Entry { int slot; juce::uint32 serial; float faderDb, trimDb; };
+    std::vector<Entry> entries;
+};
+
+class Network
+{
+public:
+    Network() = default;
+
+    int claim()
+    {
+        std::lock_guard<std::mutex> lk (claimMutex);
+        for (int i = 0; i < kMaxSlots; ++i)
+        {
+            auto& s = slots[(size_t) i];
+            if (! s.used.load())
+            {
+                s.serial.fetch_add (1);
+                s.activeLufs = -100.0f; s.shortTermOut = -100.0f; s.peakInDb = -100.0f; s.meterDb = -100.0f;
+                s.activeSeconds = 0.0f; s.faderDb = 0.0f; s.trimDb = 0.0f; s.muted = false;
+                s.cmdFaderDb = kNoCmd; s.cmdTrimDb = kNoCmd; s.cmdMute = -1;
+                for (auto& b : s.spectrum) b.store (-100.0f);
+                s.lastAudioMs = 0.0;
+                s.used.store (true);
+                return i;
+            }
+        }
+        return -1;   // red llena: la instancia funciona sola
+    }
+
+    void release (int i)
+    {
+        if (i < 0) return;
+        std::lock_guard<std::mutex> lk (claimMutex);
+        slots[(size_t) i].used.store (false);
+        slots[(size_t) i].serial.fetch_add (1);
+    }
+
+    Slot& slot (int i) { return slots[(size_t) i]; }
+
+    std::vector<int> usedSlots() const
+    {
+        std::vector<int> v;
+        for (int i = 0; i < kMaxSlots; ++i)
+            if (slots[(size_t) i].used.load()) v.push_back (i);
+        return v;
+    }
+
+    // Busca una instancia por nombre (sin mayúsculas, coincidencia parcial). -1 si no hay.
+    int findByName (const juce::String& query) const
+    {
+        const auto q = query.trim().toLowerCase();
+        int partial = -1;
+        for (int i = 0; i < kMaxSlots; ++i)
+        {
+            const auto& s = slots[(size_t) i];
+            if (! s.used.load()) continue;
+            const auto n = s.name.toLowerCase();
+            if (n == q) return i;
+            if (partial < 0 && q.isNotEmpty() && n.contains (q)) partial = i;
+        }
+        return partial;
+    }
+
+    // ---------------------------------------------------------------- análisis global
+    // Una instancia pide "Analizar": todas reinician su medición y aprenden. La coordinadora
+    // espera a que todas tengan suficiente señal y después calcula el balance.
+    std::atomic<juce::uint32> analyzeSerial { 0 };
+    std::atomic<int> analyzeCoordinator { -1 };
+    std::atomic<double> analyzeStartMs { 0.0 };
+    std::atomic<juce::uint32> analyzeDoneSerial { 0 };
+
+    // ---------------------------------------------------------------- historial
+    void pushSnapshot (Snapshot s)
+    {
+        std::lock_guard<std::mutex> lk (historyMutex);
+        history.push_back (std::move (s));
+        if (history.size() > 30) history.erase (history.begin());
+        ++historyVersion;
+    }
+
+    // Deshace el último cambio: deja órdenes con los valores anteriores. Devuelve la etiqueta.
+    juce::String undo()
+    {
+        std::lock_guard<std::mutex> lk (historyMutex);
+        if (history.empty()) return {};
+        auto s = std::move (history.back());
+        history.pop_back();
+        ++historyVersion;
+        for (auto& e : s.entries)
+        {
+            auto& sl = slots[(size_t) e.slot];
+            if (! sl.used.load() || sl.serial.load() != e.serial) continue;
+            sl.cmdFaderDb.store (e.faderDb);
+            sl.cmdTrimDb.store (e.trimDb);
+        }
+        return s.label;
+    }
+
+    std::vector<juce::String> historyLabels()
+    {
+        std::lock_guard<std::mutex> lk (historyMutex);
+        std::vector<juce::String> v;
+        for (auto& s : history) v.push_back (s.label);
+        return v;
+    }
+
+    int getHistoryVersion() const { return historyVersion.load(); }
+
+private:
+    std::array<Slot, kMaxSlots> slots;
+    std::mutex claimMutex, historyMutex;
+    std::vector<Snapshot> history;
+    std::atomic<int> historyVersion { 0 };
+};
+} // namespace satelite
