@@ -1270,7 +1270,7 @@ int main()
         // envío a la reverb
         ask (HAT, U ("dale m\xc3\xa1s profundidad al pad"),
              aiReply ({ entender ("espacio", { canal (PAD) }, "profundidad"),
-                        { "set_send", J ({ { "canal_id", idOf (PAD) }, { "canal_nombre", "Pad" }, { "efecto", "reverb" }, { "envio_db", -14.0f }, { "motivo", "profundidad" } }) } }),
+                        { "set_send", J ({ { "canal_id", idOf (PAD) }, { "canal_nombre", "Pad" }, { "efecto", "reverb" }, { "envio_db", -6.0f }, { "motivo", "profundidad" } }) } }),
              E ({ PAD }, "rv_send", 0));
         // bajar explícito, con la IA
         {
@@ -1347,7 +1347,8 @@ int main()
         // ---- procesos automáticos contra lo que dejó la IA
         {
             const float before = P[LEAD]->getParam ("fader");
-            ask (KICK, U ("sub\xc3\xad 2 dB el lead"), {}, E ({ LEAD }, "fader", +1), false);
+            // (hay dos "Lead": el pedido lleva el ID, como cuando contestás la pregunta)
+            ask (KICK, U ("sub\xc3\xad 2 dB el Lead (ID ") + idOf (LEAD) + ")", {}, E ({ LEAD }, "fader", +1), false);
             const float aiFader = P[LEAD]->getParam ("fader");
             const int userBefore = P[LEAD]->countOrigin (kOrigUser);
             setP (*P[LEAD], "trim_auto", 1.0f);   // vos prendés el gain staging

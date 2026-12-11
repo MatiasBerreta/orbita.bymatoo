@@ -1389,7 +1389,7 @@ void SateliteProcessor::agentLogWrite (const AgentResult& r)
 
 //==============================================================================
 // COPILOTO (Etapa 3, opcional): el chat con Claude usa el mismo asistente (herramientas con rangos,
-// canales por ID estable, reglas de intención, verificación). Sin API key usa las reglas locales.
+// canales por ID estable, reglas de intención, verificación). Sin clave configurada usa las reglas locales.
 //==============================================================================
 bool SateliteProcessor::copilotoAllows (const juce::String& id)
 {
