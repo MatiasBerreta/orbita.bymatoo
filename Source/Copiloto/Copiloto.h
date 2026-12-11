@@ -205,6 +205,7 @@ public:
         notify();
     }
 
+   #if JUCE_MODAL_LOOPS_PERMITTED
     // Para los tests: espera el pedido en curso
     bool waitIdle (int timeoutMs)
     {
@@ -213,6 +214,7 @@ public:
             juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
         return ! busy;
     }
+   #endif
 
     static constexpr int kMaxHistory = 40;   // mensajes (unos 20 pedidos)
 
