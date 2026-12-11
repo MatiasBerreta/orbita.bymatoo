@@ -29,10 +29,28 @@ proyecto de Ableton ni en los presets. Si existe la variable de entorno `ANTHROP
 | | APOGEO | SATELITE |
 |---|---|---|
 | Lee | Loudness (integrado, corto plazo, LRA, true peak, PLR), entrada, limitador, BPM, análisis contra el estilo, problemas detectados, referencia cargada | Todas las instancias de la Red: tipo, grupo, loudness activo, salida, pico, fader, mute, espectro por octava, balance de referencia por tipo |
-| Toca | Cualquier parámetro de la cadena, salvo monitoreo e inversión de polaridad | Cualquier parámetro de cualquier instancia, salvo A/B, polaridad, retardo de fase, escucha de referencia y fuerza del balance |
-| Deshacer | DESHACER del chat (y también el DESHACER del plugin) | DESHACER del chat o de la pestaña RED (historial compartido de la Red) |
+| Toca | Cualquier parámetro de la cadena, salvo monitoreo e inversión de polaridad | Volumen, volumen por sección, EQ, compresor, transientes, ancho/paneo, envíos, saturación, filtros y mute de cualquier canal, con herramientas propias (ver abajo) |
+| Deshacer | DESHACER del chat (y también el DESHACER del plugin) | DESHACER del chat deshace el pedido completo, aunque después haya otros cambios |
 
-## Límites de seguridad
+## SATELITE: plan exacto, intención y verificación
+
+En SATELITE Claude no usa `aplicar_cambios`: tiene herramientas estrictas con rangos (`entender_pedido`, `preguntar`,
+`set_volume`, `set_section_volume`, `set_eq_band`, `set_compressor`, `set_transients`, `set_width`, `set_send`,
+`set_saturation`, `set_filter`, `set_mute`). Cada llamada identifica el canal por su **ID estable** y su nombre, y lleva
+valor nuevo y motivo. Recibe la tabla de canales con sus IDs y los valores actuales de cada parámetro.
+
+Antes de aplicar, el plugin impone las reglas de intención (las mismas que sin IA, ver docs/SATELITE.md):
+si el ID y el nombre no coinciden, o el productor nombró otro canal, **pregunta**; en un pedido de presencia nunca baja el
+canal pedido; en pedidos de tono compensa el volumen midiendo; solo baja un canal si se pidió. Después aplica
+exactamente el plan, mide de nuevo (~4 s), corrige o avisa, y le manda a Claude el resultado en el próximo pedido.
+El chat muestra canal, parámetro antes → después y LUFS antes → después.
+
+- **Confirmar antes de aplicar** (CONFIGURAR): muestra el plan y espera APLICAR o CANCELAR.
+- **Sin API key**: el mismo chat funciona con las reglas locales del plugin (sin internet).
+- La API actual (2026-10-21) no acepta `temperature`: la precisión sale de las herramientas estrictas, de los
+  rangos y de las reglas del plugin, no de una temperatura baja.
+
+## Límites de seguridad (APOGEO)
 
 Cada cambio pasa por `validate()` antes de tocar un parámetro:
 
@@ -59,12 +77,11 @@ Cada cambio pasa por `validate()` antes de tocar un parámetro:
 
 `CopilotoTest` (sin red ni API key, con una API simulada): límites, armado del pedido, lectura de respuestas
 y errores (401, 529, sin conexión, refusal, respuesta cortada), charla completa con resultado de la herramienta,
-deshacer, el caso sin key y una captura del chat. `UISnapshot` además prueba COPILOTO sobre el catálogo real
+deshacer, el caso sin key y una captura del chat. `SateliteTest` corre más de 30 pedidos (reglas locales y respuestas de Claude simuladas, incluidas respuestas equivocadas) y verifica en cada uno el canal, que nada baje sin pedirlo y que ningún proceso automático pise el cambio; también pistas duplicadas, reordenadas y guardar/reabrir. `UISnapshot` además prueba COPILOTO sobre el catálogo real
 de APOGEO (pide +12 dB de EQ y techo 0 dBTP, y verifica que queden en +6 dB y −0,1 dBTP, y que deshacer restaure).
 
 ## Limitaciones
 
 - Necesita internet y una API key propia; cada pedido tiene costo según el modelo.
 - Claude decide con las mediciones del plugin, no escucha el audio.
-- En SATELITE, DESHACER deshace el último cambio del historial compartido (si después de COPILOTO apretaste BALANCE, deshace primero ese).
 - Una charla larga se reinicia sola (unos 20 pedidos); los cambios ya hechos quedan.

@@ -77,19 +77,55 @@ Cada tipo tiene un nivel objetivo relativo al kick (en LU de loudness activo):
 - **Fuerza** (0–100 %) mezcla entre tu balance y el objetivo: el plugin respeta tu mezcla.
 - Seguridad: ningún paso mueve un fader más de ±6 dB, y el rango automático es −30..+6 dB.
 
-## Pedidos en texto
+## Pedidos en texto (asistente de mezcla)
 
-En la pestaña RED hay una caja para pedir cambios en castellano. Se aplican con deshacer:
+En la pestaña RED (y en la pestaña COPILOTO, con o sin IA) se piden cambios en castellano. Cada pedido se
+convierte en un **plan exacto**: canal (ID + nombre), parámetro, valor actual → valor nuevo y motivo.
+Se aplica exactamente ese plan, se mide de nuevo y se informa.
 
 | Pedido | Qué hace |
 |---|---|
-| “bajá un poco el hat” | fader del hat −2 dB (“un poquito” 1 dB, “bastante” 3 dB, “mucho” 5 dB, o “3 dB”) |
-| “subí el lead en el drop” | volumen del lead en el drop +2 dB (prende Secciones) |
-| “bajá 3 dB el pad en el break” | volumen del pad en los breaks −3 dB |
-| “muteá las voces” / “desmuteá el kick” | mute |
+| "bajá 2 dB el hat" / "bajá un poco el hat" | fader del hat −2 dB ("un poquito" 1, "bastante" 3, "mucho" 5) |
+| "subí el lead 3 dB en el drop" | volumen del lead solo en el drop (prende Secciones) |
+| "más brillo al lead" / "lead más oscuro" | shelf de agudos ±; el volumen percibido queda igual |
+| "bajo más gordo" | shelf de graves +; volumen compensado |
+| "que el kick pegue más" | más ataque en los transientes |
+| "voz al frente en el drop" / "que el bajo protagonice" | el canal sube (nunca baja) y se le hace lugar bajando 1,5 dB a los que chocan en su rango |
+| "pads más abiertos" / "abrí la voz" | ancho estéreo |
+| "más reverb a la voz" / "más delay al lead" | envíos internos |
+| "comprimí un poco más el bajo" / "más calidez al pad" | compresor / saturación (volumen compensado) |
+| "muteá el pad" / "desmuteá el pad" | mute |
 
-El destino se busca primero por el nombre de la pista y después por el tipo (hat, bajo, voz, lead, pad, synth, fx, clap, kick).
-Los pedidos los entiende el propio plugin (`Source/Satelite/Assistant.h`): no usan IA, internet ni API key. La función es pura y queda lista para que COPILOTO, si lo activás, la use.
+Reglas que el plugin impone siempre (también sobre lo que proponga la IA):
+
+- **Canal correcto.** Cada instancia tiene un **ID estable** (6 caracteres, abajo a la derecha: "ID 3F2A1C") que se
+  guarda en el proyecto. Al duplicar una pista la copia recibe un ID nuevo; al reabrir o reordenar, cada una conserva el suyo.
+  Si el pedido es ambiguo (dos pistas "Lead", un "pad" con varios pads, un canal que no existe) **pregunta** en vez de adivinar;
+  contestás con el nombre y el ID ("Lead (ID 3F2A1C)").
+- **Presencia** ("más presente", "que se escuche más", "al frente", "que protagonice"): el canal queda igual o más fuerte.
+- **Tono** (brillo, cuerpo, pegada, ancho, compresión, saturación): se mide el volumen antes y después y se compensa con el fader.
+- **Bajar** un canal solo si lo pediste. Si algo pica, baja la salida del bus de mezcla (y te avisa), nunca lo pedido.
+- **Verificación:** después de ~4 s de audio se mide de nuevo: que cambió el canal correcto, en la dirección pedida,
+  y que ningún otro cambió. El resultado muestra canal, parámetro antes → después y LUFS antes → después.
+  Si no se cumple corrige (hasta 2 veces) o avisa; si no estaba sonando, dice "sin verificar".
+- **Deshacer** deshace el pedido completo (compensaciones incluidas).
+- **Log:** cada pedido queda en `%APPDATA%\ORBITA\satelite-asistente.jsonl` (texto, respuesta cruda de la IA, plan, cambios y mediciones).
+
+Funciona sin IA, sin internet y sin API key (`Source/Satelite/Agent.h`, reglas locales).
+
+## Origen de cada cambio
+
+Cada cambio de parámetro lleva su origen: **vos** (perilla, automatización de Ableton), **la IA**, **el motor
+automático** (Analizar, balance, AUTO de cada módulo, gain staging), **Ableton al cargar** el proyecto o **deshacer**.
+
+- Lo que cambió la IA queda **bloqueado** para todos los procesos automáticos hasta que lo cambies a mano,
+  la IA lo vuelva a cambiar o aprietes Analizar. Se guarda con el proyecto.
+- Cargar o duplicar no dispara nada: el gain staging automático arranca solo cuando lo prendés vos, corrige una vez
+  y queda fijado (también después de reabrir). El nombre de la pista que manda Ableton al cargar no pisa el tipo,
+  nivel ni grupo que elegiste a mano.
+- Mediciones: en temas con kick, el loudness activo de cada canal se mide **solo en el drop** (nunca se mezcla
+  el break de un canal con el drop de otro). La verificación del asistente compara la ganancia del canal
+  (salida − entrada), que no depende de qué parte del tema esté sonando.
 
 ## Latencia
 

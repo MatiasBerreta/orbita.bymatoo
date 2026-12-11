@@ -1252,7 +1252,8 @@ void SateliteProcessor::agentVerify (bool final)
             a.reason = plan.keepLevel ? u8 ("compensaci\xc3\xb3n: el tono cambi\xc3\xb3 el volumen ") + signedDb (f.delta) + " dB"
                                       : u8 ("correcci\xc3\xb3n: el canal pedido hab\xc3\xad" "a bajado ") + signedDb (f.delta) + " dB";
             bool merged = false;
-            for (auto& x : r.actions) if (x.uid == a.uid && x.param == "fader") { x.after = a.after; x.makeup = true; merged = true; }
+            for (auto& x : r.actions)
+                if (x.uid == a.uid && x.param == "fader") { x.after = a.after; x.reason << " + " << a.reason; merged = true; }
             if (! merged) r.actions.push_back (a);
             setParamOf (a.slot, "fader", a.after, kOrigAi);
         }

@@ -334,6 +334,7 @@ inline TextIntent readText (const juce::String& text, const std::vector<Channel>
             if (num.isNotEmpty() && num == s.upToFirstOccurrenceOf ("db", false, false).replaceCharacter (',', '.') && hasDb)
                 ti.amount = juce::jlimit (0.1f, 24.0f, num.getFloatValue());
             else if (isAny (s, { "poquito", "apenas", "toque", "pelin", "pelito" })) ti.amount = 1.0f;
+            else if (s == "poco" && prev != "muy") ti.amount = 2.0f;
             else if (s == "bastante") ti.amount = 3.0f;
             else if (isAny (s, { "mucho", "muchisimo" })) ti.amount = 5.0f;
         }
@@ -347,7 +348,14 @@ inline TextIntent readText (const juce::String& text, const std::vector<Channel>
     // pedidos de tono con "bajá" ("bajá los agudos del pad"): es tono, no volumen
     if (ti.tone.isNotEmpty() && ti.down && ! w.contains ("volumen") && ti.amount == 0.0f) ti.down = false;
 
-    // ---- a qué canal
+    // ---- a qué canal. Un ID escrito ("Lead (ID 3F2A1C)", la respuesta a una pregunta) manda sobre todo lo demás.
+    for (auto& s : w)
+        if (s.length() == 6)
+            if (const auto u = parseUid (s); u != 0)
+                for (auto& c : chans)
+                    if (c.uid == u && std::find (ti.mentioned.begin(), ti.mentioned.end(), u) == ti.mentioned.end()) ti.mentioned.push_back (u);
+    if (! ti.mentioned.empty()) return ti;
+
     const bool plural = w.contains ("todos") || w.contains ("todas") || w.contains ("ambos") || (w.contains ("los") && w.contains ("dos"));
     std::vector<const Channel*> byName;
     for (auto& c : chans)
@@ -509,7 +517,7 @@ inline Plan planFromText (const juce::String& text, const std::vector<Channel>& 
     if (ti.question.isNotEmpty()) { p.question = ti.question; p.options = ti.options; return p; }
     if (ti.mentioned.empty())
     {
-        p.question = u8 ("\xc2\xbf" "A qu\xc3\xa9 canal te refer\xc3\xads? Us\xc3\xa1 el nombre de la pista o el tipo (kick, bajo, hat, lead, pad, voz...).");
+        p.question = u8 ("No encontr\xc3\xa9 a qu\xc3\xa9 canal te refer\xc3\xads. Us\xc3\xa1 el nombre de la pista o el tipo (kick, bajo, hat, lead, pad, voz...).");
         for (auto& c : chans) p.options.add (c.label());
         return p;
     }

@@ -957,6 +957,546 @@ int main()
         CHECK (procs[0]->network->usedSlots().size() == 4, "al borrar una instancia sale de la Red");
     }
 
+    //==========================================================================
+    // ASISTENTE: 30+ pedidos con lo esperado. En cada uno se verifica:
+    //   1) cambió el canal correcto (y en la dirección pedida);
+    //   2) ningún elemento quedó más bajo sin que se pidiera;
+    //   3) ningún proceso automático pisó el cambio (balance, módulos AUTO).
+    // Las respuestas de la IA son simuladas (CI no tiene API key): JSON con las mismas herramientas que usa Claude,
+    // incluidas respuestas equivocadas a propósito.
+    std::printf ("Asistente de mezcla (pedidos -> plan exacto -> verificacion)\n");
+    {
+        using namespace satelite;
+        namespace ag = satelite::agent;
+        auto U = [] (const char* s) { return juce::String::fromUTF8 (s); };
+        auto J = [] (std::initializer_list<std::pair<const char*, juce::var>> kv)
+        {
+            auto* o = new juce::DynamicObject();
+            for (auto& p : kv) o->setProperty (p.first, p.second);
+            return juce::var (o);
+        };
+        auto aiReply = [&J] (const std::vector<std::pair<juce::String, juce::var>>& calls, const juce::String& text = {})
+        {
+            juce::Array<juce::var> content;
+            content.add (J ({ { "type", "thinking" }, { "thinking", "" }, { "signature", "x" } }));
+            if (text.isNotEmpty()) content.add (J ({ { "type", "text" }, { "text", text } }));
+            int n = 0;
+            for (auto& c : calls)
+                content.add (J ({ { "type", "tool_use" }, { "id", "toolu_" + juce::String (++n) }, { "name", c.first }, { "input", c.second } }));
+            return juce::JSON::toString (J ({ { "type", "message" }, { "role", "assistant" }, { "content", content },
+                                              { "stop_reason", calls.empty() ? "end_turn" : "tool_use" } }), true);
+        };
+
+        const auto logFile = juce::File::getCurrentWorkingDirectory().getChildFile ("satelite-asistente-test.jsonl");
+        logFile.deleteFile();
+
+        struct Ch { const char* name; Source::Kind kind; float db; };
+        const Ch defs[] { { "Kick", Source::Kick, -12.0f }, { "Bass", Source::Bass, -14.0f }, { "Hat", Source::Hat, -16.0f },
+                          { "Lead", Source::Lead, -18.0f }, { "Pad", Source::Pad, -16.0f }, { "Vocal", Source::Lead, -20.0f },
+                          { "Mix Bus", Source::Pad, 0.0f } };
+        enum { KICK, BASS, HAT, LEAD, PAD, VOC, BUS };
+        std::vector<std::unique_ptr<SateliteProcessor>> P;
+        std::vector<Source> S;
+        auto build = [&] (const std::vector<int>& order, const std::vector<juce::MemoryBlock>* states)
+        {
+            P.clear(); S.clear();
+            P.resize (7);
+            for (int i : order)
+            {
+                auto p = std::make_unique<SateliteProcessor>();
+                p->setPlayConfigDetails (2, 2, kSr, kBlock);
+                p->prepareToPlay (kSr, kBlock);
+                if (states != nullptr) p->setStateInformation ((*states)[(size_t) i].getData(), (int) (*states)[(size_t) i].getSize());
+                juce::AudioProcessor::TrackProperties tp;
+                tp.name = defs[i].name;
+                tp.colour = juce::Colours::orange;
+                p->updateTrackProperties (tp);
+                p->agentLogFile = logFile;
+                p->tick();
+                if (i == BUS && states == nullptr) { p->setType (kMixBus); p->setLevel (kBus); }
+                P[(size_t) i] = std::move (p);
+            }
+            for (auto& d : defs) S.push_back ({ d.kind, d.db });
+            S[VOC].phase = 0.3;
+        };
+        build ({ KICK, BASS, HAT, LEAD, PAD, VOC, BUS }, nullptr);
+
+        juce::AudioBuffer<float> b (2, kBlock), bus (2, kBlock);
+        long long t = 0;
+        std::vector<std::unique_ptr<SateliteProcessor>> extra;   // pistas duplicadas
+        std::vector<Source> extraSrc;
+        bool kickOn = true;
+        auto play = [&] (double seconds)
+        {
+            const int blocks = (int) (seconds * kSr / kBlock);
+            for (int k = 0; k < blocks; ++k, t += kBlock)
+            {
+                bus.clear();
+                for (int i = 0; i < BUS; ++i)
+                {
+                    S[(size_t) i].render (b, t);
+                    if (i == KICK && ! kickOn) b.clear();
+                    if (i == VOC) b.applyGain (0.8f);
+                    P[(size_t) i]->processBlock (b, midi);
+                    for (int ch = 0; ch < 2; ++ch) bus.addFrom (ch, 0, b, ch, 0, kBlock);
+                }
+                for (size_t e = 0; e < extra.size(); ++e)
+                {
+                    extraSrc[e].render (b, t);
+                    extra[e]->processBlock (b, midi);
+                    for (int ch = 0; ch < 2; ++ch) bus.addFrom (ch, 0, b, ch, 0, kBlock);
+                }
+                P[BUS]->processBlock (bus, midi);
+                if (k % 6 == 0)
+                {
+                    for (auto& p : P) p->tick();
+                    for (auto& p : extra) p->tick();
+                }
+            }
+        };
+        auto all = [&]
+        {
+            std::vector<SateliteProcessor*> v;
+            for (auto& p : P) v.push_back (p.get());
+            for (auto& p : extra) v.push_back (p.get());
+            return v;
+        };
+        auto byUid = [&] (juce::uint32 u) -> SateliteProcessor*
+        {
+            for (auto* p : all()) if (p->getUid() == u) return p;
+            return nullptr;
+        };
+        auto gainOf = [&] (SateliteProcessor* p) { return p->network->slot (p->getSlot()).gainDb.load(); };
+        auto paramsOf = [&] (SateliteProcessor* p)
+        {
+            std::map<juce::String, float> m;
+            for (auto* prm : p->getParameters())
+                if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (prm)) m[rp->getParameterID()] = rp->convertFrom0to1 (rp->getValue());
+            return m;
+        };
+        auto idOf = [&] (int i) { return P[(size_t) i]->getUidText(); };
+        auto canal = [&] (int i) { return std::pair<juce::String, juce::String> { idOf (i), defs[i].name }; };
+
+        play (6.0);
+        CHECK (P[KICK]->mix.section.load() == MixModule::kSecDrop, "suena el drop (kick)");
+        {
+            std::set<juce::uint32> ids;
+            for (auto* p : all()) ids.insert (p->getUid());
+            CHECK (ids.size() == 7 && ids.count (0) == 0, "cada instancia tiene un ID estable distinto (%s, %s, ...)", idOf (0).toRawUTF8(), idOf (1).toRawUTF8());
+        }
+
+        int requests = 0, passed = 0;
+        struct Expect
+        {
+            std::vector<int> targets;        // canales que tienen que cambiar
+            juce::String param;              // parámetro que tiene que moverse en el canal pedido ("" = cualquiera)
+            int dir = 0;                     // +1 sube, -1 baja, 0 cualquiera
+            bool lowerOk = false;            // se pidió bajar (o mutear) el canal
+            bool room = false;               // pedido de presencia: se puede bajar o recortar a otros
+            bool question = false;           // el pedido es ambiguo: no se cambia nada
+            bool noChange = false;           // no se cambia nada (sin pregunta)
+            std::vector<int> mustNotLower;   // canales que nunca bajan en este pedido
+        };
+        auto ask = [&] (int from, const juce::String& text, const juce::String& raw, Expect ex, bool autoCheck = true)
+        {
+            ++requests;
+            std::map<SateliteProcessor*, std::map<juce::String, float>> before;
+            std::map<SateliteProcessor*, float> gBefore;
+            for (auto* p : all()) { before[p] = paramsOf (p); gBefore[p] = gainOf (p); }
+            const auto r0 = P[(size_t) from]->agentSubmit (text, raw);
+            for (int k = 0; k < 400 && P[(size_t) from]->agentBusy(); ++k) play (0.1);
+            const auto r = P[(size_t) from]->agentLast();
+            juce::StringArray why;
+
+            if (ex.question || ex.noChange)
+            {
+                if (ex.question && r.question.isEmpty()) why.add ("no pregunto");
+                for (auto* p : all())
+                    if (paramsOf (p) != before[p]) why.add ("cambio " + p->getInstanceName() + " sin aplicar nada");
+            }
+            else
+            {
+                if (r.failed) why.add ("la verificacion fallo: " + r.details.joinIntoString (" / "));
+                if (! r.question.isEmpty()) why.add ("pregunto: " + r.question);
+                // 1) canal correcto y dirección
+                for (int ti : ex.targets)
+                {
+                    auto* tp = ti < 100 ? P[(size_t) ti].get() : extra[(size_t) (ti - 100)].get();
+                    bool hit = false;
+                    for (auto& a : r.actions)
+                        if (a.uid == tp->getUid() && ! a.makeup && (ex.param.isEmpty() || a.param == ex.param))
+                        {
+                            const float now = tp->getParam (a.param);
+                            const float d = now - before[tp][a.param];
+                            if (ex.dir == 0 || (ex.dir > 0 ? d > 0.01f : d < -0.01f)) hit = true;
+                        }
+                    if (! hit) why.add ("no cambio " + juce::String (ex.param) + " en " + tp->getInstanceName());
+                }
+                for (auto& a : r.actions)
+                {
+                    bool isTarget = false;
+                    for (int ti : ex.targets)
+                        isTarget |= (ti < 100 ? P[(size_t) ti].get() : extra[(size_t) (ti - 100)].get())->getUid() == a.uid;
+                    const bool isBus = a.uid == P[BUS]->getUid() && a.param == "out_gain";
+                    if (! isTarget && ! a.makeup && ! isBus && ! ex.room) why.add ("toco otro canal: " + a.channel + " " + a.param);
+                    if (! isTarget && ex.room && a.after > a.before + 0.01f && a.param == "fader") why.add ("subio otro canal: " + a.channel);
+                }
+                // 2) nada más bajo sin pedirlo (ganancia medida de cada canal; el bus solo por headroom)
+                for (auto* p : all())
+                {
+                    if (p == P[BUS].get()) continue;
+                    bool target = false;
+                    for (int ti : ex.targets) target |= (ti < 100 ? P[(size_t) ti].get() : extra[(size_t) (ti - 100)].get()) == p;
+                    const float g0 = gBefore[p], g1 = gainOf (p);
+                    if (g0 < -90.0f || g1 < -90.0f) { if (! (target && ex.lowerOk) && g1 < -90.0f && g0 > -90.0f) why.add (p->getInstanceName() + " quedo en silencio"); continue; }
+                    if ((target && ex.lowerOk) || (! target && ex.room)) continue;
+                    if (g1 - g0 < -0.6f) why.add (p->getInstanceName() + " bajo " + juce::String (g1 - g0, 1) + " dB sin pedirlo");
+                }
+                for (int ti : ex.mustNotLower)
+                {
+                    auto* p = P[(size_t) ti].get();
+                    if (p->getParam ("fader") < before[p]["fader"] - 0.01f) why.add (p->getInstanceName() + ": bajo el fader");
+                }
+                // 3) los procesos automáticos no pisan lo que hizo la IA
+                if (autoCheck)
+                {
+                    std::vector<std::pair<SateliteProcessor*, std::pair<juce::String, float>>> want;
+                    for (auto& a : r.actions)
+                        if (auto* p = byUid (a.uid)) want.push_back ({ p, { a.param, p->getParam (a.param) } });
+                    P[KICK]->balanceNow();
+                    for (auto* p : all()) p->tick();
+                    for (auto& w : want) w.first->runAuto (SateliteProcessor::kAutoAll & ~SateliteProcessor::kAutoRef, "test auto");
+                    for (auto* p : all()) p->tick();
+                    for (auto& w : want)
+                        if (std::fabs (w.first->getParam (w.second.first) - w.second.second) > 0.02f)
+                            why.add ("un proceso automatico piso " + w.first->getInstanceName() + " " + w.second.first);
+                    play (4.0);   // que se asiente la medición antes del próximo pedido
+                }
+            }
+            const bool ok = why.isEmpty();
+            if (ok) ++passed;
+            CHECK (ok, "#%02d \"%s\"%s -> %s", requests, text.toRawUTF8(), raw.isNotEmpty() ? " [IA simulada]" : "",
+                   ok ? (r.question.isNotEmpty() ? ("pregunta: " + r.question.upToFirstOccurrenceOf ("\n", false, false)).toRawUTF8()
+                                                 : (r.lines.isEmpty() ? juce::String ("sin cambios") : r.lines.joinIntoString (" | ")).toRawUTF8())
+                      : why.joinIntoString ("; ").toRawUTF8());
+            if (ok && ! r.details.isEmpty() && ! ex.question && ! ex.noChange)
+                for (auto& d : r.details) std::printf ("          %s\n", d.toRawUTF8());
+            juce::ignoreUnused (r0);
+            return r;
+        };
+        auto E = [] (std::vector<int> tg, const char* param, int dir) { Expect e; e.targets = tg; e.param = param; e.dir = dir; return e; };
+
+        // ---- reglas locales (sin IA, sin internet)
+        ask (HAT, U ("m\xc3\xa1s brillo al lead"), {}, E ({ LEAD }, "eq4_gain", +1));
+        ask (KICK, "bajo mas gordo", {}, E ({ BASS }, "eq1_gain", +1));
+        ask (LEAD, U ("que el kick pegue m\xc3\xa1s"), {}, E ({ KICK }, "ts_att", +1));
+        { auto e = E ({ HAT }, "fader", -1); e.lowerOk = true; ask (KICK, U ("baj\xc3\xa1 2 dB el hat"), {}, e); }
+        { auto e = E ({ VOC }, "sec_drop", +1); e.room = true; ask (PAD, "voz al frente en el drop", {}, e); }
+        ask (BASS, U ("pads m\xc3\xa1s abiertos"), {}, E ({ PAD }, "width", +1));
+        ask (HAT, U ("sub\xc3\xad 3 dB el lead"), {}, E ({ LEAD }, "fader", +1));
+        { auto e = E ({ BASS }, "fader", +1); e.room = true; ask (KICK, "que el bajo protagonice", {}, e); }
+        ask (LEAD, U ("menos brillo en el hat"), {}, E ({ HAT }, "eq4_gain", -1));
+        ask (KICK, U ("m\xc3\xa1s reverb a la voz"), {}, E ({ VOC }, "rv_send", +1));
+        { auto e = E ({ PAD }, "mute", +1); e.lowerOk = true; ask (HAT, U ("mute\xc3\xa1 el pad"), {}, e, false); }
+        ask (HAT, U ("desmute\xc3\xa1 el pad"), {}, E ({ PAD }, "mute", -1));
+        { auto e = E ({ LEAD }, "fader", +1); e.room = true; ask (BASS, U ("el lead m\xc3\xa1s presente"), {}, e); }
+        { auto e = E ({ HAT }, "fader", +1); e.room = true; ask (PAD, U ("que se escuche m\xc3\xa1s el hat"), {}, e); }
+        ask (VOC, U ("comprim\xc3\xad un poco m\xc3\xa1s el bajo"), {}, E ({ BASS }, "comp_thr", -1));
+        ask (KICK, U ("m\xc3\xa1s calidez al pad"), {}, E ({ PAD }, "sat_drive", +1));
+        { auto e = E ({ VOC }, "sec_break", -1); e.lowerOk = true; ask (LEAD, U ("baj\xc3\xa1 un poquito la voz en el break"), {}, e); }
+        ask (BASS, U ("sub\xc3\xad los hats"), {}, E ({ HAT }, "fader", +1));
+        ask (PAD, U ("m\xc3\xa1s delay al lead"), {}, E ({ LEAD }, "dl_send", +1));
+        ask (HAT, U ("lead m\xc3\xa1s oscuro"), {}, E ({ LEAD }, "eq4_gain", -1));
+        ask (KICK, U ("abr\xc3\xad la voz"), {}, E ({ VOC }, "width", +1));
+        { Expect e; e.question = true; ask (KICK, U ("sub\xc3\xad el viol\xc3\xadn"), {}, e); }
+        { Expect e; e.question = true; ask (KICK, U ("m\xc3\xa1s brillo"), {}, e); }
+
+        // ---- IA simulada (las mismas herramientas que usa Claude)
+        auto entender = [&] (const char* intent, std::vector<std::pair<juce::String, juce::String>> tg, const char* resumen)
+        {
+            juce::Array<juce::var> arr;
+            for (auto& c : tg) arr.add (J ({ { "canal_id", c.first }, { "canal_nombre", c.second } }));
+            return std::pair<juce::String, juce::var> { "entender_pedido", J ({ { "intencion", intent }, { "canales_objetivo", arr }, { "resumen", resumen } }) };
+        };
+        auto eqCall = [&] (std::pair<juce::String, juce::String> c, int band, const char* shape, float f, float g, float q, const char* why)
+        {
+            return std::pair<juce::String, juce::var> { "set_eq_band", J ({ { "canal_id", c.first }, { "canal_nombre", c.second }, { "banda", band }, { "forma", shape },
+                                                                           { "frecuencia_hz", f }, { "ganancia_db", g }, { "q", q }, { "motivo", why } }) };
+        };
+        auto volCall = [&] (std::pair<juce::String, juce::String> c, float now, float db, const char* why)
+        {
+            return std::pair<juce::String, juce::var> { "set_volume", J ({ { "canal_id", c.first }, { "canal_nombre", c.second }, { "db_actual", now }, { "db_nuevo", db }, { "motivo", why } }) };
+        };
+
+        ask (KICK, U ("m\xc3\xa1s brillo al lead"),
+             aiReply ({ entender ("tono", { canal (LEAD) }, "brillo al lead"), eqCall (canal (LEAD), 4, "agudo_shelf", 9000.0f, 3.0f, 0.7f, "aire arriba") }, "Le doy aire al lead."),
+             E ({ LEAD }, "eq4_gain", +1));
+        // la IA se equivoca: baja la voz en un pedido de presencia -> se rechaza; el recorte del pad (hacer lugar) queda
+        {
+            auto e = E ({ VOC }, "fader", 0); e.room = true; e.mustNotLower = { VOC }; e.targets = {};
+            const float vf = P[VOC]->getParam ("fader"), pf = P[PAD]->getParam ("fader");
+            const auto r = ask (BASS, "que la voz protagonice",
+                                aiReply ({ entender ("presencia", { canal (VOC) }, "voz protagonista"), volCall (canal (VOC), vf, vf - 4.0f, "control"),
+                                           volCall (canal (PAD), pf, pf - 2.0f, "hacer lugar") }), e);
+            CHECK (P[VOC]->getParam ("fader") >= vf - 0.01f && r.notes.joinIntoString (" ").contains ("no pediste bajarlo"),
+                   "  la IA quiso bajar la voz en un pedido de presencia: rechazado y avisado");
+        }
+        // la IA manda el ID de un canal con el nombre de otro -> pregunta
+        { Expect e; e.question = true;
+          ask (HAT, U ("m\xc3\xa1s brillo al lead"), aiReply ({ entender ("tono", { canal (LEAD) }, "brillo"), eqCall ({ idOf (PAD), "Lead" }, 4, "agudo_shelf", 8000.0f, 2.0f, 0.7f, "brillo") }), e); }
+        // ID inexistente -> no se aplica nada
+        { Expect e; e.noChange = true;
+          ask (HAT, U ("m\xc3\xa1s brillo al lead"), aiReply ({ eqCall ({ "ZZ0000", "Lead" }, 4, "agudo_shelf", 8000.0f, 2.0f, 0.7f, "brillo") }), e); }
+        // el productor nombra el hat y la IA quiere tocar el lead -> pregunta
+        { Expect e; e.question = true;
+          ask (KICK, U ("m\xc3\xa1s brillo al hat"), aiReply ({ entender ("tono", { canal (LEAD) }, "brillo"), eqCall (canal (LEAD), 4, "agudo_shelf", 8000.0f, 2.0f, 0.7f, "brillo") }), e); }
+        // consulta: la IA contesta en texto, no se toca nada
+        { Expect e; e.noChange = true;
+          ask (KICK, U ("\xc2\xbf" "qu\xc3\xa9 pista est\xc3\xa1 m\xc3\xa1s fuerte?"), aiReply ({}, "El kick es el que manda, como tiene que ser."), e); }
+        // tono + fader hacia abajo sin pedirlo -> el fader se rechaza, el EQ queda y el volumen se compensa
+        {
+            const float bf = P[BASS]->getParam ("fader");
+            ask (LEAD, "bajo mas gordo",
+                 aiReply ({ entender ("tono", { canal (BASS) }, "cuerpo al bajo"), eqCall (canal (BASS), 1, "grave_shelf", 90.0f, 5.0f, 0.7f, "cuerpo"),
+                            volCall (canal (BASS), bf, bf - 3.0f, "compensar") }),
+                 E ({ BASS }, "eq1_gain", +1));
+        }
+        // compresión con la herramienta de compresor
+        ask (PAD, U ("que el hat est\xc3\xa9 m\xc3\xa1s controlado"),
+             aiReply ({ entender ("dinamica", { canal (HAT) }, "controlar el hat"),
+                        { "set_compressor", J ({ { "canal_id", idOf (HAT) }, { "canal_nombre", "Hat" }, { "umbral_db", -28.0f }, { "ratio", 3.0f },
+                                                 { "ataque_ms", 10.0f }, { "release_ms", 80.0f }, { "mezcla_pct", 100.0f }, { "motivo", "controlar picos" } }) } }),
+             E ({ HAT }, "", 0));
+        // envío a la reverb
+        ask (HAT, U ("dale m\xc3\xa1s profundidad al pad"),
+             aiReply ({ entender ("espacio", { canal (PAD) }, "profundidad"),
+                        { "set_send", J ({ { "canal_id", idOf (PAD) }, { "canal_nombre", "Pad" }, { "efecto", "reverb" }, { "envio_db", -14.0f }, { "motivo", "profundidad" } }) } }),
+             E ({ PAD }, "rv_send", 0));
+        // bajar explícito, con la IA
+        {
+            const float hf = P[HAT]->getParam ("fader");
+            auto e = E ({ HAT }, "fader", -1); e.lowerOk = true;
+            ask (BASS, U ("baj\xc3\xa1 1 dB el hat"), aiReply ({ entender ("volumen_bajar", { canal (HAT) }, "bajar hat"), volCall (canal (HAT), hf, hf - 1.0f, "pedido") }), e);
+        }
+
+        // ---- pista duplicada: mismo nombre, ID nuevo; el pedido ambiguo se pregunta y el ID elige el canal
+        {
+            juce::MemoryBlock st;
+            P[LEAD]->getStateInformation (st);
+            auto dup = std::make_unique<SateliteProcessor>();
+            dup->setPlayConfigDetails (2, 2, kSr, kBlock);
+            dup->prepareToPlay (kSr, kBlock);
+            dup->setStateInformation (st.getData(), (int) st.getSize());
+            juce::AudioProcessor::TrackProperties tp; tp.name = "Lead"; dup->updateTrackProperties (tp);
+            dup->agentLogFile = logFile;
+            dup->tick();
+            CHECK (dup->getUid() != P[LEAD]->getUid() && dup->getUid() != 0, "pista duplicada: ID nuevo (%s, el original sigue %s)", dup->getUidText().toRawUTF8(), idOf (LEAD).toRawUTF8());
+            CHECK (dup->countOrigin (kOrigUser) == 0, "duplicar no cuenta como cambio tuyo");
+            extra.push_back (std::move (dup));
+            extraSrc.push_back ({ Source::Lead, -20.0f });
+            play (5.0);
+
+            { Expect e; e.question = true;
+              const auto r = ask (KICK, U ("m\xc3\xa1s brillo al lead"), {}, e);
+              CHECK (r.options.size() == 2 && r.question.contains ("Lead"), "  pregunta cual de los dos Lead (con sus IDs)"); }
+            // el productor contesta eligiendo uno (el texto de la opción lleva el ID)
+            const float origB = P[LEAD]->getParam ("eq4_gain");
+            const std::pair<juce::String, juce::String> dupC { extra[0]->getUidText(), "Lead" };
+            ask (KICK, U ("m\xc3\xa1s brillo al Lead (ID ") + dupC.first + ")",
+                 aiReply ({ entender ("tono", { dupC }, "brillo al duplicado"),
+                            eqCall ({ extra[0]->getUidText(), "Lead" }, 4, "agudo_shelf", 7000.0f, 4.0f, 0.7f, "brillo") }),
+                 E ({ 100 }, "eq4_gain", +1));
+            CHECK (std::fabs (P[LEAD]->getParam ("eq4_gain") - origB) < 0.01f, "  el Lead original no se toco");
+            const float dupB = extra[0]->getParam ("eq1_gain");
+            ask (HAT, U ("m\xc3\xa1s cuerpo al Lead (ID ") + idOf (LEAD) + ")", {}, E ({ LEAD }, "eq1_gain", +1));
+            CHECK (std::fabs (extra[0]->getParam ("eq1_gain") - dupB) < 0.01f, "  el duplicado no se toco");
+        }
+
+        // ---- confirmar antes de aplicar
+        {
+            const float before = P[PAD]->getParam ("width");
+            auto r = P[KICK]->agentSubmit (U ("pads m\xc3\xa1s abiertos"), {}, true);
+            for (auto* p : all()) p->tick();
+            CHECK (r.pending && std::fabs (P[PAD]->getParam ("width") - before) < 0.01f, "confirmar: muestra el plan y no aplica nada (%s)", r.lines.joinIntoString (" | ").toRawUTF8());
+            P[KICK]->agentDecide (false);
+            for (auto* p : all()) p->tick();
+            CHECK (P[KICK]->agentLast().cancelled && std::fabs (P[PAD]->getParam ("width") - before) < 0.01f, "confirmar: CANCELAR no aplica nada");
+            P[KICK]->agentSubmit (U ("pads m\xc3\xa1s abiertos"), {}, true);
+            P[KICK]->agentDecide (true);
+            for (int k = 0; k < 400 && P[KICK]->agentBusy(); ++k) play (0.1);
+            CHECK (P[PAD]->getParam ("width") > before + 1.0f && P[KICK]->agentLast().finished, "confirmar: APLICAR aplica el plan (%.0f -> %.0f %%)", before, P[PAD]->getParam ("width"));
+        }
+
+        // ---- deshacer un pedido completo (varios canales)
+        {
+            std::map<SateliteProcessor*, std::map<juce::String, float>> before;
+            for (auto* p : all()) before[p] = paramsOf (p);
+            const auto r = ask (KICK, U ("el bajo m\xc3\xa1s presente"), {}, [&] { auto e = E ({ BASS }, "fader", +1); e.room = true; return e; }(), false);
+            int touched = 0;
+            for (auto* p : all()) if (paramsOf (p) != before[p]) ++touched;
+            CHECK (P[KICK]->agentUndo (r.group), "deshacer el pedido");
+            for (int k = 0; k < 3; ++k) for (auto* p : all()) p->tick();
+            bool back = true;
+            for (auto* p : all())
+                for (auto& kv : before[p])
+                    if (std::fabs (p->getParam (kv.first) - kv.second) > 0.02f) back = false;
+            CHECK (back && touched >= 1, "deshacer vuelve atras todo el pedido (%d canales tocados, compensaciones incluidas)", touched);
+            play (4.0);
+        }
+
+        // ---- procesos automáticos contra lo que dejó la IA
+        {
+            const float before = P[LEAD]->getParam ("fader");
+            ask (KICK, U ("sub\xc3\xad 2 dB el lead"), {}, E ({ LEAD }, "fader", +1), false);
+            const float aiFader = P[LEAD]->getParam ("fader");
+            const int userBefore = P[LEAD]->countOrigin (kOrigUser);
+            setP (*P[LEAD], "trim_auto", 1.0f);   // vos prendés el gain staging
+            P[LEAD]->tick();
+            play (8.0);
+            CHECK (std::fabs (P[LEAD]->getParam ("fader") - aiFader) < 0.02f && aiFader > before, "gain staging no pisa el fader que subio la IA (%.1f dB)", aiFader);
+            CHECK (P[LEAD]->countOrigin (kOrigUser) == userBefore + 1, "prender el gain staging cuenta como cambio tuyo (uno solo)");
+            CHECK (P[LEAD]->isLocked ("fader") && P[LEAD]->blockedAutoChanges > 0, "fader del lead bloqueado: %d cambios automaticos rechazados", P[LEAD]->blockedAutoChanges);
+            setP (*P[LEAD], "fader", aiFader - 1.0f);   // lo cambiás a mano: se libera
+            P[LEAD]->tick();
+            CHECK (! P[LEAD]->isLocked ("fader"), "si lo cambias a mano, se libera");
+            setP (*P[LEAD], "trim_auto", 0.0f);
+            P[LEAD]->tick();
+            play (4.0);
+        }
+
+        // ---- el log de cada pedido
+        {
+            const auto& log = P[KICK]->agentLog;
+            bool fields = log.size() > 0;
+            for (auto& e : log)
+                for (auto* k : { "pedido", "respuesta_ia", "plan", "aplicado", "mediciones", "resultado" })
+                    if (! e.getDynamicObject()->hasProperty (k)) fields = false;
+            juce::StringArray lines;
+            logFile.readLines (lines);
+            lines.removeEmptyStrings();
+            CHECK (fields && lines.size() >= requests - 2, "log por pedido: texto, respuesta cruda de la IA, plan, cambios y mediciones (%d lineas)", lines.size());
+            bool rawKept = false;
+            for (auto& l : lines) if (l.contains ("toolu_") && l.contains ("set_eq_band")) rawKept = true;
+            CHECK (rawKept, "el log guarda la respuesta cruda de la IA");
+        }
+
+        // ---- guardar, reabrir y reordenar
+        {
+            std::vector<juce::MemoryBlock> states (7);
+            std::vector<juce::uint32> uids;
+            std::vector<juce::StringArray> locks;
+            for (int i = 0; i < 7; ++i) { P[(size_t) i]->getStateInformation (states[(size_t) i]); uids.push_back (P[(size_t) i]->getUid()); locks.push_back (P[(size_t) i]->lockedParams()); }
+            const float bassF = P[BASS]->getParam ("fader");
+            extra.clear(); extraSrc.clear();
+            P.clear();
+            build ({ BUS, VOC, PAD, LEAD, HAT, BASS, KICK }, &states);   // otro orden: otros lugares en la Red
+            bool same = true, locksOk = true, noUser = true;
+            for (int i = 0; i < 7; ++i)
+            {
+                same &= P[(size_t) i]->getUid() == uids[(size_t) i];
+                locksOk &= P[(size_t) i]->lockedParams() == locks[(size_t) i];
+                noUser &= P[(size_t) i]->countOrigin (kOrigUser) == 0 && P[(size_t) i]->trimAutoState.load() != 1;
+            }
+            CHECK (same, "reabrir en otro orden: cada canal conserva su ID");
+            CHECK (locksOk, "reabrir: se conserva lo que bloqueo la IA");
+            CHECK (noUser, "reabrir: la carga es del host (0 cambios tuyos, no se dispara nada)");
+            play (6.0);
+            CHECK (std::fabs (P[BASS]->getParam ("fader") - bassF) < 0.02f, "reabrir y reproducir: nada se corrige solo");
+            ask (HAT, U ("m\xc3\xa1s brillo al bajo"),
+                 aiReply ({ entender ("tono", { canal (BASS) }, "brillo"), eqCall ({ agent::uidText (uids[BASS]), "Bass" }, 4, "agudo_shelf", 6000.0f, 6.0f, 0.7f, "brillo") }),
+                 E ({ BASS }, "eq4_gain", +1));
+        }
+
+        // ---- headroom: si algo pica, baja el bus de mezcla, nunca lo pedido
+        {
+            const float lf = P[LEAD]->getParam ("fader");
+            const auto r = ask (KICK, U ("sub\xc3\xad 12 dB el lead"), {}, E ({ LEAD }, "fader", +1), false);
+            const bool busTouched = std::fabs (P[BUS]->getParam ("out_gain")) > 0.01f;
+            CHECK (P[LEAD]->getParam ("fader") > lf + 5.0f && (! busTouched || r.details.joinIntoString (" ").contains ("headroom")),
+                   "headroom: el lead sube (%.1f -> %.1f dB)%s", lf, P[LEAD]->getParam ("fader"), busTouched ? " y baja la salida del bus de mezcla, con aviso" : "");
+            P[KICK]->agentUndo (r.group);
+            for (auto* p : all()) p->tick();
+        }
+
+        std::printf ("  ---- %d de %d pedidos pasaron\n", passed, requests);
+        CHECK (requests >= 30 && passed == requests, "asistente: %d/%d pedidos correctos", passed, requests);
+        P.clear(); extra.clear();
+    }
+
+    //==========================================================================
+    std::printf ("Cambios fantasma (origen de cada cambio)\n");
+    {
+        using namespace satelite;
+        // gain staging terminado + guardar + reabrir: no se vuelve a medir ni a corregir
+        auto a = makeProc ("Bass", 0xff00ff00);
+        Source src { Source::Bass, -20.0f };
+        juce::AudioBuffer<float> b (2, kBlock);
+        long long t = 0;
+        auto run = [&] (SateliteProcessor& p, double s)
+        {
+            for (int k = 0; k < (int) (s * kSr / kBlock); ++k, t += kBlock) { src.render (b, t); p.processBlock (b, midi); if (k % 6 == 0) p.tick(); }
+        };
+        setP (*a, "trim_auto", 1.0f);
+        a->tick();
+        run (*a, 8.0);
+        CHECK (a->trimAutoState.load() == 2, "gain staging hecho (trim %.1f dB)", a->getParam ("trim"));
+        const float trim0 = a->getParam ("trim");
+        CHECK (a->countOrigin (kOrigUser) == 1 && a->countOrigin (kOrigAuto) >= 1, "origen: 1 cambio tuyo (prenderlo) y el resto automatico");
+        a->setGroup (kGDrums);   // grupo elegido a mano
+        juce::MemoryBlock st;
+        a->getStateInformation (st);
+        a.reset();
+
+        auto c = std::make_unique<SateliteProcessor>();
+        c->setPlayConfigDetails (2, 2, kSr, kBlock);
+        c->prepareToPlay (kSr, kBlock);
+        c->tick();
+        c->setStateInformation (st.getData(), (int) st.getSize());
+        juce::AudioProcessor::TrackProperties tp; tp.name = "Bass"; c->updateTrackProperties (tp);
+        c->tick();
+        CHECK (c->countOrigin (kOrigUser) == 0 && c->countOrigin (kOrigHost) > 0, "cargar el proyecto: los cambios son del host (%d), ninguno tuyo", c->countOrigin (kOrigHost));
+        CHECK (c->trimAutoState.load() == 2, "cargar con el gain staging prendido no lo vuelve a disparar");
+        run (*c, 8.0);
+        CHECK (std::fabs (c->getParam ("trim") - trim0) < 0.01f, "reproducir despues de cargar: el trim no se toca (%.1f dB)", c->getParam ("trim"));
+        CHECK (c->getGroup() == kGDrums, "el nombre de la pista al cargar no pisa el grupo elegido a mano");
+        tp.name = "Bass 2"; c->updateTrackProperties (tp); c->tick();
+        CHECK (c->getGroup() == kGDrums && c->getInstanceName() == "Bass 2", "renombrar la pista cambia el nombre, no el grupo elegido");
+
+        // los cambios propios del plugin no se confunden con los tuyos
+        const int u0 = c->countOrigin (kOrigUser);
+        c->runAuto (SateliteProcessor::kAutoAll & ~SateliteProcessor::kAutoRef, "auto");
+        c->tick(); c->tick();
+        CHECK (c->countOrigin (kOrigUser) == u0, "un AUTO del plugin no cuenta como cambio tuyo");
+        setP (*c, "width", 140.0f);
+        c->tick();
+        CHECK (c->countOrigin (kOrigUser) == u0 + 1 && c->originLog.back().id == "width", "mover una perilla si cuenta como cambio tuyo");
+        c.reset();
+
+        // el análisis mide la misma sección: con kick, solo el drop
+        auto kick = makeProc ("Kick", 0xffff0000);
+        auto pad = makeProc ("Pad", 0xff0000ff);
+        Source ks { Source::Kick, -10.0f }, ps { Source::Pad, -20.0f };
+        juce::AudioBuffer<float> kb (2, kBlock), pb (2, kBlock);
+        auto both = [&] (double s, bool kickOn, float padDb)
+        {
+            ps.gainDb = padDb;
+            for (int k = 0; k < (int) (s * kSr / kBlock); ++k, t += kBlock)
+            {
+                ks.render (kb, t); if (! kickOn) kb.clear(); kick->processBlock (kb, midi);
+                ps.render (pb, t); pad->processBlock (pb, midi);
+                if (k % 6 == 0) { kick->tick(); pad->tick(); }
+            }
+        };
+        both (8.0, true, -20.0f);
+        const float dropLufs = pad->measuredLufs();
+        both (3.0, false, -20.0f);  // entra el break
+        both (8.0, false, -8.0f);   // y en el break el pad suena 12 dB más fuerte
+        CHECK (pad->mix.section.load() == MixModule::kSecBreak, "suena el break");
+        CHECK (std::fabs (pad->measuredLufs() - dropLufs) < 0.5f && pad->measuredSection() == 1,
+               "medicion del pad: solo el drop (%.1f LUFS; con el break mezclado daria %.1f)", pad->measuredLufs(), pad->inLoudness.integrated.load());
+        CHECK (pad->network->slot (pad->getSlot()).measuredSection.load() == 1, "la Red sabe en que seccion se midio");
+    }
+
     std::printf (failures == 0 ? "\nTODO OK\n" : "\n%d FALLAS\n", failures);
     return failures == 0 ? 0 : 1;
 }

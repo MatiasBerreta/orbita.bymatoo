@@ -140,6 +140,7 @@ public:
     {
         const auto text = rawText.trim();
         if (text.isEmpty() || busy) return;
+        if (hasPendingApproval()) decide (false);   // un pedido nuevo cancela el plan sin confirmar
         if (! settings.hasKey())
         {
             if (host.offline)   // sin key: reglas locales, sin red
@@ -153,7 +154,6 @@ public:
                                     "Es opcional: todo lo dem\xc3\xa1s del plugin funciona sin key y sin internet.") });
             return;
         }
-        if (hasPendingApproval()) decide (false);   // un pedido nuevo cancela el plan sin confirmar
         if (history.size() > kMaxHistory)
         {
             newChat();
