@@ -77,7 +77,7 @@ void StereoMeter::paint (juce::Graphics& g)
     const float bw = (r.getWidth() - 4.0f) / 2.0f;
     for (int ch = 0; ch < 2; ++ch)
     {
-        auto bar = Rectangle<float> (r.getX() + ch * (bw + 4.0f), r.getY(), bw, r.getHeight());
+        auto bar = juce::Rectangle<float> (r.getX() + ch * (bw + 4.0f), r.getY(), bw, r.getHeight());
         g.setColour (C::bg);
         g.fillRoundedRectangle (bar, 2.0f);
         const float db = proc.outMeterDb[(size_t) ch].load();
