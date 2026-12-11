@@ -6,7 +6,7 @@
 namespace orbita::ui
 {
 // Perilla con nombre arriba y valor abajo, enganchada a un parámetro.
-class Knob : public juce::Component
+class Knob : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     Knob (juce::AudioProcessorValueTreeState& state, const juce::String& paramId, const juce::String& title,
