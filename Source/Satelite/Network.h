@@ -19,7 +19,7 @@ constexpr int kBands = 32;           // bandas de espectro (tercios de octava ap
 constexpr float kNoCmd = -1000.0f;   // "sin orden pendiente"
 
 // Origen de cada cambio de parámetro: así el plugin nunca confunde sus propios cambios con los del productor.
-enum Origin : int { kOrigUser = 0, kOrigAi, kOrigAuto, kOrigHost, kOrigUndo };
+enum Origin : int { kOrigUser = 0, kOrigAi, kOrigAuto, kOrigHost, kOrigUndo, kOrigPeak };
 inline const char* originName (int o)
 {
     switch (o)
@@ -29,6 +29,7 @@ inline const char* originName (int o)
         case kOrigAuto: return "automatico";
         case kOrigHost: return "Ableton (carga)";
         case kOrigUndo: return "deshacer";
+        case kOrigPeak: return "ajuste de picos";
         default:        return "?";
     }
 }
@@ -145,6 +146,8 @@ public:
         std::lock_guard<std::mutex> lk (claimMutex);
         slots[(size_t) i].used.store (false);
         slots[(size_t) i].serial.fetch_add (1);
+        int mainMe = i;
+        if (mainSlot.compare_exchange_strong (mainMe, -1)) { masterPeakDb = -100.0f; masterCoverage = 0.0f; peakBusy = 0; }
         int me = i;
         if (groove.owner.compare_exchange_strong (me, -1)) { groove.pattern = 0; groove.ringLastPos = -1; }
     }
@@ -223,6 +226,53 @@ public:
     std::atomic<juce::uint32> analyzeDoneSerial { 0 };
 
     KickGroove groove;
+
+    // ---------------------------------------------------------------- master (instancia Main)
+    // La instancia Main mide el pico del master en todo el tema y, cuando se le pide, mueve todos los faders
+    // de salida la misma cantidad de dB para que ese pico quede en -6 dBFS (el balance no cambia).
+    std::atomic<int> mainSlot { -1 };
+    std::atomic<float> masterPeakDb { -100.0f };      // pico máximo del tema completo (con la mezcla actual)
+    std::atomic<float> masterCoverage { 0.0f };       // parte del tema medida con la mezcla actual (0..1)
+    std::atomic<float> masterSongSeconds { 0.0f };    // largo del tema medido
+    std::atomic<bool> masterEstimated { false };      // parte del pico es estimado (falta volver a escuchar)
+    std::atomic<int> peakBusy { 0 };                  // 1 esperando audio, 2 verificando
+    std::atomic<juce::uint32> mixSerial { 0 };        // la mezcla cambió (pedido, Analizar): lo medido antes queda viejo
+
+    struct PeakRequest { juce::String reason; juce::uint32 requester = 0, group = 0; };
+    void requestPeakAdjust (const juce::String& reason, juce::uint32 requesterUid, juce::uint32 group)
+    {
+        std::lock_guard<std::mutex> lk (peakMutex);
+        if (group != 0 && group == peakRequest.group) return;   // Analizar termina en cada instancia: un solo ajuste
+        peakRequest = { reason, requesterUid, group };
+        ++peakRequestSerial;
+    }
+    bool takePeakRequest (juce::uint32& seen, PeakRequest& out)
+    {
+        std::lock_guard<std::mutex> lk (peakMutex);
+        if (seen == peakRequestSerial) return false;
+        seen = peakRequestSerial;
+        out = peakRequest;
+        return true;
+    }
+    // Resultado de cada ajuste: lo muestra la instancia que lo pidió (en el chat y en la barra de estado)
+    void postPeakReport (const juce::String& text, juce::uint32 requesterUid)
+    {
+        std::lock_guard<std::mutex> lk (peakMutex);
+        peakReports.push_back ({ ++peakReportSerial, requesterUid, text });
+        if (peakReports.size() > 32) peakReports.erase (peakReports.begin());
+    }
+    // avisos nuevos para esta instancia (en orden)
+    juce::StringArray takePeakReports (juce::uint32& seen, juce::uint32 me)
+    {
+        std::lock_guard<std::mutex> lk (peakMutex);
+        juce::StringArray out;
+        for (auto& r : peakReports)
+            if (r.serial > seen && r.to == me) out.add (r.text);
+        seen = peakReportSerial;
+        return out;
+    }
+    juce::uint32 peakReportSerialNow() { std::lock_guard<std::mutex> lk (peakMutex); return peakReportSerial; }
+    juce::uint32 peakRequestSerialNow() { std::lock_guard<std::mutex> lk (peakMutex); return peakRequestSerial; }
 
     // ---------------------------------------------------------------- historial
     void pushSnapshot (Snapshot s)
@@ -307,7 +357,11 @@ public:
 
 private:
     std::array<Slot, kMaxSlots> slots;
-    std::mutex claimMutex, historyMutex;
+    std::mutex claimMutex, historyMutex, peakMutex;
+    PeakRequest peakRequest;
+    juce::uint32 peakRequestSerial = 0, peakReportSerial = 0;
+    struct PeakReport { juce::uint32 serial, to; juce::String text; };
+    std::vector<PeakReport> peakReports;
     std::vector<Snapshot> history;
     std::atomic<int> historyVersion { 0 };
     std::atomic<int> requestCounter { 0 };

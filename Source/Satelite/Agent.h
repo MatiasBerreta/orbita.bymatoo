@@ -229,7 +229,17 @@ struct Plan
     juce::StringArray notes;               // lo rechazado o corregido, y por qué
     bool keepLevel = false;                // tono: el volumen percibido queda igual
     bool atLeastLevel = true;              // el canal pedido queda igual o más fuerte (salvo que se pida bajar)
+    bool peakAdjust = false;               // pidió ajustar los picos del master a -6 dBFS (todos los canales juntos)
 };
+
+// "ajustá los picos del master a -6", "picos a -6", "headroom del master"
+inline bool isPeakRequest (const juce::String& text)
+{
+    const auto t = assistant::plain (text);
+    const bool pico = t.contains ("pico") || t.contains ("peak") || t.contains ("headroom");
+    const bool where = t.contains ("master") || t.contains ("-6") || t.contains ("6 db") || t.contains ("6db") || t.contains ("ajust");
+    return pico && where;
+}
 
 inline bool hasTarget (const Plan& p, juce::uint32 uid) { return std::find (p.targets.begin(), p.targets.end(), uid) != p.targets.end(); }
 
@@ -513,6 +523,13 @@ inline Plan planFromText (const juce::String& text, const std::vector<Channel>& 
 {
     Plan p;
     p.source = "reglas";
+    if (isPeakRequest (text))
+    {
+        p.intent = "picos_master";
+        p.peakAdjust = true;
+        p.explanation = u8 ("Ajustar los picos del master a -6 dBFS moviendo todos los canales lo mismo.");
+        return p;
+    }
     const auto ti = readText (text, chans);
     if (ti.question.isNotEmpty()) { p.question = ti.question; p.options = ti.options; return p; }
     if (ti.mentioned.empty())
@@ -646,6 +663,11 @@ inline juce::var toolDefinitions()
                                           { "frecuencia_hz", sType ("number", "Frecuencia de corte en Hz.") } })));
     t.add (makeTool ("set_mute", u8 ("Mute del canal. Solo si el productor lo pidi\xc3\xb3."),
                      with (chanProps(), { { "muteado", sType ("boolean", "true = muteado.") } })));
+    t.add (makeTool ("ajustar_picos_master",
+                     u8 ("Lleva el pico del master general a -6 dBFS moviendo el fader de salida de TODOS los canales la misma cantidad de dB "
+                         "(el balance no cambia; no toca EQ, compresi\xc3\xb3n ni nada m\xc3\xa1s). Usala si el productor pide ajustar los picos, "
+                         "el headroom o el nivel general del master. Despu\xc3\xa9s de cualquier otro pedido el plugin ya lo hace solo."),
+                     { { "motivo", sType ("string", u8 ("Por qu\xc3\xa9, en una frase corta.")) } }));
     return juce::var (t);
 }
 
@@ -665,7 +687,11 @@ inline juce::String systemPrompt()
                "7. Cambios moderados y musicales, lo m\xc3\xadnimo para lograr el pedido, dentro de los rangos de cada herramienta.\n"
                "8. El plugin aplica exactamente tus acciones (nada m\xc3\xa1s), mide de nuevo y te informa el resultado en el pr\xc3\xb3ximo mensaje. "
                "Las reglas 4 a 6 se verifican: una acci\xc3\xb3n que las rompa se descarta.\n"
-               "9. Si te preguntan algo sin pedir cambios, respond\xc3\xa9 en texto, corto. Nunca digas que cambiaste algo que no est\xc3\xa1 en tus herramientas.\n\n"
+               "9. Si te preguntan algo sin pedir cambios, respond\xc3\xa9 en texto, corto. Nunca digas que cambiaste algo que no est\xc3\xa1 en tus herramientas.\n"
+               "10. Regla principal: el pico del master general queda en -6 dBFS. Despu\xc3\xa9s de cada pedido el plugin mueve TODOS los canales la misma "
+               "cantidad de dB (fader de salida) para llevar el master a -6: ning\xc3\xban canal se lleva a -6 y el balance no cambia. "
+               "Por eso nunca bajes canales para hacer headroom ni uses limitadores: aplic\xc3\xa1 solo lo pedido. "
+               "Si el productor pide ajustar los picos o el nivel del master, llam\xc3\xa1 a ajustar_picos_master.\n\n"
                "Habl\xc3\xa1s castellano rioplatense, con voseo, corto y claro.");
 }
 
@@ -722,6 +748,12 @@ inline Plan planFromToolCalls (const std::vector<ToolCall>& calls, const std::ve
                 for (auto& c : *arr)
                     if (auto* ch = findChannel (chans, parseUid (c.getProperty ("canal_id", juce::var()).toString())))
                         p.targets.push_back (ch->uid);
+            continue;
+        }
+        if (call.name == "ajustar_picos_master")
+        {
+            p.peakAdjust = true;
+            if (p.intent.isEmpty()) p.intent = "picos_master";
             continue;
         }
         if (call.name == "preguntar")
@@ -807,8 +839,9 @@ inline Plan planFromToolCalls (const std::vector<ToolCall>& calls, const std::ve
 // Se imponen sobre el plan (de la IA o de las reglas): canal correcto, nunca bajar lo que se pidió destacar.
 inline void enforce (Plan& p, const juce::String& userText, const std::vector<Channel>& chans)
 {
-    const auto ti = readText (userText, chans);
     if (p.question.isNotEmpty()) { p.actions.clear(); return; }
+    if (p.peakAdjust && p.actions.empty()) return;   // solo el ajuste de picos: no hay canales que resolver
+    const auto ti = readText (userText, chans);
     if (ti.question.isNotEmpty())
     {
         p.question = ti.question;

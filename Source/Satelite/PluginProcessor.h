@@ -20,6 +20,7 @@
 #include "../Copiloto/Copiloto.h"
 #include "../Copiloto/ApvtsCatalog.h"
 #include "Agent.h"
+#include "MasterPeak.h"
 #include <map>
 #include <set>
 
@@ -155,6 +156,18 @@ public:
     juce::uint32 getUid() const { return uid; }
     juce::String getUidText() const { return satelite::agent::uidText (uid); }
 
+    // ---- PICO DEL MASTER a -6 dBFS (regla principal). La instancia Main (tipo "Main", en el master de Ableton)
+    // mide el pico del tema completo; después de Analizar, de cada pedido al asistente o del botón, mueve TODOS los
+    // faders de salida la misma cantidad de dB. No corre solo: nunca en bucle.
+    static constexpr float kMasterTargetDb = -6.0f, kMasterTolDb = 0.5f;
+    bool isMainInstance() const { return isMain.load(); }
+    void requestPeakAdjust (const juce::String& reason = "boton", juce::uint32 group = 0);
+    juce::String masterStatus() const;          // "Master: pico -2.0 dBFS · sobran 4.0 dB ..."
+    juce::String lastPeakReport;                // último ajuste pedido por esta instancia
+    juce::StringArray peakReportLog;            // todos los avisos de ajuste que recibió esta instancia
+    satelite::MasterPeaks master;               // solo en la instancia Main (hilo de mensajes)
+    std::vector<int> peakTargets();             // instancias que suman directo al master
+
     // ---- ASISTENTE de mezcla: pedido -> plan exacto -> aplicar -> medir de nuevo -> informar
     struct AgentResult
     {
@@ -241,6 +254,23 @@ private:
     void agentStep();
     void agentVerify (bool force);
     void agentLogWrite (const AgentResult& r);
+
+    // master
+    std::atomic<bool> isMain { false };
+    struct PeakItem { long long seg; float peakDb; long long stamp; };
+    juce::AbstractFifo peakFifo { 4096 };
+    std::array<PeakItem, 4096> peakItems {};
+    long long curSeg = -1, mainSamples = 0;   // hilo de audio
+    float curSegPk = 0.0f;
+    std::atomic<long long> mainSamplesNow { 0 };
+    long long ignoreUntil = 0;
+    juce::uint32 seenPeakReq = 0, seenMixSerial = 0, seenPeakReport = 0;
+    satelite::Network::PeakRequest peakPending;
+    int peakState = 0, peakCorrections = 0;
+    bool peakInterimDone = false;
+    void masterTick();
+    void masterAdjust (bool correction);
+    void pushPeakItem (long long seg, float pk);
     orbita::copiloto::Handled copilotoHandle (const juce::String& raw, const juce::String& text, int lineId);
     juce::String slotLabel (int slot) const;
     void publishParams();
