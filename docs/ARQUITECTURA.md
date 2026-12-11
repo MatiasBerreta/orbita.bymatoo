@@ -14,7 +14,7 @@ Suite de mezcla y mastering con asistente de IA, para Ableton Live 12 (VST3, Win
 ## Principios
 
 1. **El hilo de audio nunca espera**: sin memoria nueva, sin archivos, sin locks. Todo lo pesado (análisis, referencia, IA) corre en hilos aparte y le pasa resultados al audio por valores atómicos o colas sin bloqueo.
-2. **Latencia fija**: la cadena completa reporta una sola latencia a Ableton (fase lineal + lookahead + oversampling). Apagar un módulo no cambia la latencia (se compensa con un delay), así Ableton nunca re-sincroniza a mitad del tema.
+2. **Latencia estable**: la cadena reporta una sola latencia a Ableton. Prender o apagar módulos no la cambia (la saturación y el estéreo corren siempre, el dry va retrasado igual); solo cambia al pasar la EQ a fase lineal o al activar la multibanda, que son decisiones de setup, no de automatización.
 3. **Seguridad**: cada parámetro que toque el modo automático o la IA pasa por límites (por ejemplo, ninguna banda de EQ automática mueve más de ±6 dB, el limitador nunca baja de techo −0,1 dBTP).
 4. **Respetar el tema**: el modo automático corrige problemas y acerca a la curva objetivo con moderación; no cambia la producción.
 
@@ -78,6 +78,6 @@ COPILOTO puede subir o bajar el volumen de cualquier canal o bus ("bajá un poco
 
 ## Limitaciones conocidas (honestas)
 
-- **Vista previa de codec**: codificar MP3/AAC real dentro del plugin necesita encoders con licencia. Se hará una **simulación** (pérdida de agudos, ancho y pre-eco típicos de cada bitrate), no el codec real.
+- **Vista previa de codec**: codificar MP3/AAC real dentro del plugin necesita encoders con licencia. Es una **simulación** (corte de agudos y side de agudos reducido, como el joint stereo), no el codec real; sirve para ver si el master clipea después de codificar.
 - **BPM y secciones**: el BPM se toma de Ableton; las secciones (intro/break/drop) se detectan por energía y graves, y pueden equivocarse en arreglos atípicos.
-- **Fase lineal** suma latencia (~40–90 ms según el módulo). Para mezclar en vivo conviene el modo de fase mínima.
+- **Fase lineal y multibanda** suman latencia (~85 ms cada una a 48 kHz; base ~47 ms). Para tocar en vivo conviene fase mínima y multibanda apagada.

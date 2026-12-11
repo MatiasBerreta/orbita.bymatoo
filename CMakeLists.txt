@@ -30,6 +30,7 @@ endif()
 #==============================================================================
 # APOGEO.BYMATOO - mastering (Etapa 1)
 juce_add_plugin(ApogeoByMatoo
+    VERSION 1.0.0
     COMPANY_NAME "Matoo"
     COMPANY_WEBSITE "https://github.com/MatiasBerreta"
     PLUGIN_MANUFACTURER_CODE Mato
@@ -75,7 +76,7 @@ if(ORB_BUILD_TESTS)
     target_sources(UISnapshot PRIVATE Tests/UISnapshot.cpp
                    Source/Apogeo/PluginProcessor.cpp Source/Apogeo/PluginEditor.cpp)
     target_compile_definitions(UISnapshot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1
-        JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="APOGEO.BYMATOO" JucePlugin_VersionString="0.1.0")
+        JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="APOGEO.BYMATOO" JucePlugin_VersionString="1.0.0")
     target_link_libraries(UISnapshot PRIVATE juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 endif()
 

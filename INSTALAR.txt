@@ -9,21 +9,52 @@ ORBITA.BYMATOO - Instalacion en Windows (Ableton Live 12)
        - Toca "Rescan"
 4. En el Browser: Plug-Ins > VST3 > Matoo > APOGEO.BYMATOO
 
-Uso (version 0.1: modulo de medicion)
--------------------------------------
-1. Pone APOGEO.BYMATOO al FINAL de la cadena del Master.
-2. Elegi el OBJETIVO arriba a la derecha (Club / Psytrance -7 LUFS, Spotify -14, etc.).
-3. Reproduci el tema completo de principio a fin: el INTEGRADO y el LRA se calculan
-   sobre todo lo que sono desde el ultimo RESET.
-4. Toca RESET antes de medir otra pasada.
 
-Que mide
+APOGEO 1.0 - Mastering automatico
+=================================
+
+Preparar
 --------
-- Loudness ITU-R BS.1770-4 / EBU R128: momentaneo, corto plazo, integrado, LRA y maximos.
-- True peak (inter-sample, sobremuestreo x4) y sample peak.
-- PLR (pico vs loudness): si baja de 6 dB el master esta muy aplastado.
-- Espectro en vivo y promedio (con inclinacion de 4,5 dB/oct: una mezcla equilibrada se ve plana).
-- Goniometro y correlacion de fase (si baja de 0 se pierde en mono).
-- DC offset, clipping y BPM de Ableton.
+1. Exporta la mezcla terminada (WAV 24 bit o 32 float, sin limitador en el Master,
+   picos por debajo de -1 dBFS).
+2. Proyecto nuevo: arrastra el WAV a UN canal de audio.
+3. Carga APOGEO.BYMATOO al final de ese canal (o en el Master).
 
-En esta version el audio pasa intacto: todavia no procesa, solo mide.
+Masterizar en un boton
+----------------------
+1. Pestana ANALISIS: elegi el ESTILO (Psytrance Progresivo, Full-On, Techno, House, Pop,
+   Hip-Hop / Trap).
+2. Toca ANALIZAR Y MASTERIZAR y dale Play (ideal: la parte del drop mas fuerte).
+3. A los 20 s de musica se aplica solo (con 8 s ya podes tocar APLICAR YA).
+   Configura entrada, EQ, supresor, dinamica, saturacion, estereo y loudness segun lo
+   que detecto. La lista "DETECTADO Y CORREGIDO" te dice que encontro.
+4. Escucha. Si algo no te gusta, ajusta el modulo a mano o toca DESHACER.
+
+Comparar honestamente
+---------------------
+- Pestana SALIDA > BYPASS IGUALADO: escuchas la mezcla original al MISMO loudness que el
+  master (si suena mejor solo porque esta mas fuerte, aca se nota).
+- Pestana REFERENCIA > CARGAR: un tema comercial (WAV, AIFF, FLAC, MP3, OGG).
+  ESCUCHAR REF lo pasa al mismo loudness siguiendo la posicion de Ableton.
+  TONO / ANCHO / DINAMICA / LOUDNESS / TODO acercan tu master a la referencia
+  (primero hace falta ANALIZAR).
+- SALIDA > Delta: escuchas solo lo que agrega o saca un modulo.
+- SALIDA > Sistema: club, auto, celular, laptop, auriculares.
+- SALIDA > Codec: MP3 / AAC SIMULADOS (filtros, no el codificador real), con el true peak
+  despues del codec para ver si clipea.
+
+Exportar
+--------
+1. APAGAR MONITOREO (si hay algo de escucha prendido, el aviso rojo te lo dice).
+   Ojo: lo que escuchas es lo que se exporta.
+2. Si exportas a 16 bit: SALIDA > Dither 16 bit (con SHAPING) y en Ableton
+   deja el dither de exportacion APAGADO (no dos dithers).
+3. Exporta el tema entero: la latencia la compensa Ableton.
+
+Notas
+-----
+- Latencia: unos 47 ms normal; sube con EQ en fase lineal y con la multibanda (hasta ~220 ms
+  a 48 kHz). Ableton la compensa; para tocar en vivo no conviene.
+- El modo automatico no cambia el arreglo ni los sonidos: corrige balance tonal, dinamica,
+  imagen estereo y loudness, de forma suave para respetar tu mezcla.
+- DESHACER / REHACER arriba guardan cada cambio que hagas en el plugin.
