@@ -1,0 +1,29 @@
+ORBITA.BYMATOO - Instalacion en Windows (Ableton Live 12)
+==========================================================
+
+1. Cerra Ableton.
+2. Copia la carpeta "APOGEO_BYMATOO.vst3" (la carpeta entera) en:
+       C:\Program Files\Common Files\VST3
+3. Abri Ableton > Settings (Ctrl + ,) > Plug-Ins:
+       - Activa "Use VST3 Plug-In System Folders"
+       - Toca "Rescan"
+4. En el Browser: Plug-Ins > VST3 > Matoo > APOGEO.BYMATOO
+
+Uso (version 0.1: modulo de medicion)
+-------------------------------------
+1. Pone APOGEO.BYMATOO al FINAL de la cadena del Master.
+2. Elegi el OBJETIVO arriba a la derecha (Club / Psytrance -7 LUFS, Spotify -14, etc.).
+3. Reproduci el tema completo de principio a fin: el INTEGRADO y el LRA se calculan
+   sobre todo lo que sono desde el ultimo RESET.
+4. Toca RESET antes de medir otra pasada.
+
+Que mide
+--------
+- Loudness ITU-R BS.1770-4 / EBU R128: momentaneo, corto plazo, integrado, LRA y maximos.
+- True peak (inter-sample, sobremuestreo x4) y sample peak.
+- PLR (pico vs loudness): si baja de 6 dB el master esta muy aplastado.
+- Espectro en vivo y promedio (con inclinacion de 4,5 dB/oct: una mezcla equilibrada se ve plana).
+- Goniometro y correlacion de fase (si baja de 0 se pierde en mono).
+- DC offset, clipping y BPM de Ableton.
+
+En esta version el audio pasa intacto: todavia no procesa, solo mide.

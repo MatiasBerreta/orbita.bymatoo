@@ -1,0 +1,136 @@
+// Verificación de la medición contra señales de EBU Tech 3341 / 3342.
+// Devuelve 1 si alguna prueba falla (GitHub Actions corta el build).
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+#include "../Source/Common/LoudnessMeter.h"
+#include "../Source/Common/PeakMeters.h"
+
+namespace
+{
+int failures = 0;
+constexpr double pi = 3.14159265358979323846;
+
+void check (const char* name, double value, double expected, double tolerance)
+{
+    const bool ok = std::fabs (value - expected) <= tolerance;
+    std::printf ("[%s] %-46s %8.2f  (esperado %.2f ± %.2f)\n", ok ? " OK " : "FAIL", name, value, expected, tolerance);
+    if (! ok) ++failures;
+}
+
+double dbToGain (double db) { return std::pow (10.0, db / 20.0); }
+
+// genera un seno estéreo y lo pasa por el medidor en bloques de 512
+void feedSine (orbita::LoudnessMeter& m, double sr, double seconds, double hz, double dbfsL, double dbfsR)
+{
+    const int n = (int) (seconds * sr);
+    std::vector<float> l (512), r (512);
+    const double gL = dbfsL <= -200 ? 0.0 : dbToGain (dbfsL), gR = dbfsR <= -200 ? 0.0 : dbToGain (dbfsR);
+    static double phase = 0.0;
+    for (int done = 0; done < n; done += 512)
+    {
+        const int len = std::min (512, n - done);
+        for (int i = 0; i < len; ++i)
+        {
+            const double s = std::sin (phase);
+            phase += 2.0 * pi * hz / sr;
+            l[(size_t) i] = (float) (s * gL);
+            r[(size_t) i] = (float) (s * gR);
+        }
+        const float* ch[2] { l.data(), r.data() };
+        m.process (ch, 2, len);
+    }
+}
+} // namespace
+
+int main()
+{
+    for (double sr : { 44100.0, 48000.0, 96000.0 })
+    {
+        std::printf ("\n=== %.0f Hz ===\n", sr);
+
+        // EBU 3341 caso 1: seno 1 kHz estéreo a -23 dBFS -> -23 LUFS (M, S, I)
+        {
+            orbita::LoudnessMeter m; m.prepare (sr);
+            feedSine (m, sr, 20.0, 1000.0, -23.0, -23.0);
+            check ("3341-1 integrado -23 dBFS", m.integrated.load(), -23.0, 0.1);
+            check ("3341-1 momentaneo", m.momentary.load(), -23.0, 0.1);
+            check ("3341-1 corto plazo", m.shortTerm.load(), -23.0, 0.1);
+        }
+        // EBU 3341 caso 2: -33 dBFS -> -33 LUFS
+        {
+            orbita::LoudnessMeter m; m.prepare (sr);
+            feedSine (m, sr, 20.0, 1000.0, -33.0, -33.0);
+            check ("3341-2 integrado -33 dBFS", m.integrated.load(), -33.0, 0.1);
+        }
+        // EBU 3341 caso 3: 10 s @-36, 60 s @-23, 10 s @-36 -> -23 LUFS (gating relativo)
+        {
+            orbita::LoudnessMeter m; m.prepare (sr);
+            feedSine (m, sr, 10.0, 1000.0, -36.0, -36.0);
+            feedSine (m, sr, 60.0, 1000.0, -23.0, -23.0);
+            feedSine (m, sr, 10.0, 1000.0, -36.0, -36.0);
+            check ("3341-3 gating relativo", m.integrated.load(), -23.0, 0.1);
+        }
+        // EBU 3341 caso 5: 20 s @-26, 20.1 s @-20, 20 s @-26 -> -23 LUFS
+        {
+            orbita::LoudnessMeter m; m.prepare (sr);
+            feedSine (m, sr, 20.0, 1000.0, -26.0, -26.0);
+            feedSine (m, sr, 20.1, 1000.0, -20.0, -20.0);
+            feedSine (m, sr, 20.0, 1000.0, -26.0, -26.0);
+            check ("3341-5 integrado", m.integrated.load(), -23.0, 0.1);
+        }
+        // Mono a 0 dBFS solo en L -> -3.01 LUFS
+        {
+            orbita::LoudnessMeter m; m.prepare (sr);
+            feedSine (m, sr, 10.0, 997.0, 0.0, -300.0);
+            check ("seno 0 dBFS solo L", m.integrated.load(), -3.01, 0.1);
+        }
+        // EBU 3342 caso 1: 20 s @-20 + 20 s @-30 -> LRA 10 LU
+        {
+            orbita::LoudnessMeter m; m.prepare (sr);
+            feedSine (m, sr, 20.0, 1000.0, -20.0, -20.0);
+            feedSine (m, sr, 20.0, 1000.0, -30.0, -30.0);
+            check ("3342-1 LRA", m.lra.load(), 10.0, 1.0);
+        }
+        // EBU 3342 caso 2: 20 s @-20 + 20 s @-15 -> LRA 5 LU
+        {
+            orbita::LoudnessMeter m; m.prepare (sr);
+            feedSine (m, sr, 20.0, 1000.0, -20.0, -20.0);
+            feedSine (m, sr, 20.0, 1000.0, -15.0, -15.0);
+            check ("3342-2 LRA", m.lra.load(), 5.0, 1.0);
+        }
+
+        // True peak: seno a fs/4 con fase 45° -> muestras a -3.01 dBFS, pico real 0 dBTP
+        {
+            orbita::TruePeakMeter tp;
+            tp.reset();
+            const int n = (int) sr;
+            std::vector<float> l ((size_t) n), r ((size_t) n);
+            for (int i = 0; i < n; ++i)
+                l[(size_t) i] = r[(size_t) i] = (float) std::sin (pi / 2.0 * i + pi / 4.0);
+            const float* ch[2] { l.data(), r.data() };
+            tp.process (ch, 2, n);
+            check ("sample peak fs/4", tp.samplePeakDb(), -3.01, 0.05);
+            check ("true peak fs/4 (inter-sample)", tp.truePeakDb(), 0.0, 0.3);
+        }
+    }
+
+    // Correlación
+    {
+        orbita::CorrelationMeter c; c.prepare (48000.0);
+        std::vector<float> l (48000), r (48000), inv (48000);
+        for (int i = 0; i < 48000; ++i)
+        {
+            l[(size_t) i] = r[(size_t) i] = (float) std::sin (2.0 * pi * 440.0 * i / 48000.0);
+            inv[(size_t) i] = -l[(size_t) i];
+        }
+        c.process (l.data(), r.data(), 48000);
+        check ("correlacion L=R", c.value.load(), 1.0, 0.01);
+        c.prepare (48000.0);
+        c.process (l.data(), inv.data(), 48000);
+        check ("correlacion L=-R", c.value.load(), -1.0, 0.01);
+    }
+
+    std::printf ("\n%s (%d fallas)\n", failures == 0 ? "TODO OK" : "HAY FALLAS", failures);
+    return failures == 0 ? 0 : 1;
+}

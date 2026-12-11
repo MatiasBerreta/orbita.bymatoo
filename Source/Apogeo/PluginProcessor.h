@@ -1,0 +1,96 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <array>
+#include "../Common/LoudnessMeter.h"
+#include "../Common/PeakMeters.h"
+
+namespace apogeo
+{
+struct Target
+{
+    const char* name;
+    float lufs;
+};
+
+// Objetivos de loudness integrado. Techo de true peak: parámetro aparte (por defecto -1 dBTP).
+inline const std::array<Target, 9> kTargets { {
+    { "Club / Psytrance (-7 LUFS)", -7.0f },
+    { "Club fuerte (-6 LUFS)", -6.0f },
+    { "Club suave (-8 LUFS)", -8.0f },
+    { "Streaming general (-14 LUFS)", -14.0f },
+    { "Spotify (-14 LUFS)", -14.0f },
+    { "Apple Music (-16 LUFS)", -16.0f },
+    { "YouTube (-14 LUFS)", -14.0f },
+    { "SoundCloud (-9 LUFS)", -9.0f },
+    { "Beatport (-8 LUFS)", -8.0f },
+} };
+
+constexpr int kScopeFifoSize = 1 << 15;
+} // namespace apogeo
+
+//==============================================================================
+class ApogeoProcessor : public juce::AudioProcessor
+{
+public:
+    ApogeoProcessor();
+    ~ApogeoProcessor() override = default;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return "APOGEO.BYMATOO"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    //==============================================================================
+    juce::AudioProcessorValueTreeState apvts;
+
+    // Medición (se lee desde la interfaz)
+    orbita::LoudnessMeter loudness;
+    orbita::TruePeakMeter truePeak;
+    orbita::CorrelationMeter correlation;
+    std::array<std::atomic<float>, 2> blockPeak {};   // máximo desde la última lectura de la UI
+    std::array<std::atomic<float>, 2> dcOffset {};
+    std::atomic<double> currentSampleRate { 48000.0 };
+    std::atomic<double> hostBpm { 0.0 };
+
+    void requestMeterReset() { resetRequested.store (true); }
+    float getTargetLufs() const;
+    float getCeilingDb() const { return ceilingParam->load(); }
+
+    // Señal para el espectro y el goniómetro (un solo lector: la UI)
+    int popScope (float* l, float* r, int maxSamples);
+
+private:
+    static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
+
+    std::atomic<float>* targetParam = nullptr;
+    std::atomic<float>* ceilingParam = nullptr;
+    std::atomic<bool> resetRequested { false };
+
+    juce::AbstractFifo scopeFifo { apogeo::kScopeFifoSize };
+    std::vector<float> scopeL, scopeR;
+
+    std::array<double, 2> dcState {};
+    double dcCoef = 0.0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ApogeoProcessor)
+};

@@ -1,0 +1,91 @@
+// Prueba de punta a punta: pasa ~20 s de un "tema" sintético (kick, bajo, hats y pad estéreo)
+// por processBlock, deja correr la interfaz y guarda capturas PNG del editor.
+#include "../Source/Apogeo/PluginProcessor.h"
+
+static void pump (int ms)
+{
+    juce::MessageManager::getInstance()->runDispatchLoopUntil (ms);
+}
+
+static void snap (juce::Component& c, const juce::String& name)
+{
+    auto img = c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+    juce::File f = juce::File::getCurrentWorkingDirectory().getChildFile (name);
+    f.deleteFile();
+    juce::FileOutputStream os (f);
+    juce::PNGImageFormat().writeImageToStream (img, os);
+    std::printf ("wrote %s\n", f.getFullPathName().toRawUTF8());
+}
+
+int main()
+{
+    juce::ScopedJuceInitialiser_GUI init;
+    const double sr = 48000.0;
+    const int block = 512;
+    const double pi = juce::MathConstants<double>::pi;
+
+    auto proc = std::make_unique<ApogeoProcessor>();
+    proc->setPlayConfigDetails (2, 2, sr, block);
+    proc->prepareToPlay (sr, block);
+
+    std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditor());
+    pump (200);
+    snap (*ed, "ui_empty.png");
+
+    juce::AudioBuffer<float> buf (2, block);
+    juce::MidiBuffer midi;
+    juce::Random rng (7);
+    const double beat = 60.0 / 140.0;
+    double padPhase = 0.0, kickPhase = 0.0, bassPhase = 0.0;
+    float hatLp = 0.0f;
+    long long t = 0;
+
+    const int blocks = (int) (20.0 * sr / block);
+    for (int b = 0; b < blocks; ++b)
+    {
+        for (int i = 0; i < block; ++i, ++t)
+        {
+            const double ts = (double) t / sr;
+            const double inBeat = std::fmod (ts, beat);
+            const double sixteenth = std::fmod (ts, beat / 4.0);
+
+            // kick: barrido 150 -> 45 Hz
+            const double kf = 45.0 + 105.0 * std::exp (-inBeat * 30.0);
+            kickPhase += 2.0 * pi * kf / sr;
+            const double kick = 0.9 * std::sin (kickPhase) * std::exp (-inBeat * 7.0);
+
+            // bajo rodante psy: 3 de cada 4 semicorcheas
+            bassPhase += 2.0 * pi * 55.0 / sr;
+            const int step = (int) (inBeat / (beat / 4.0));
+            const double bassEnv = step == 0 ? 0.0 : std::exp (-sixteenth * 18.0);
+            const double bass = 0.45 * std::tanh (2.0 * std::sin (bassPhase)) * bassEnv;
+
+            // hats: ruido agudo en las corcheas en contratiempo
+            const float n = rng.nextFloat() * 2.0f - 1.0f;
+            hatLp += 0.5f * (n - hatLp);
+            const double hatEnv = (step == 2) ? std::exp (-sixteenth * 60.0) : 0.0;
+            const double hat = 0.18 * (n - hatLp) * hatEnv;
+
+            // pad estéreo con desafinación
+            padPhase += 2.0 * pi * 220.0 / sr;
+            const double padL = 0.06 * (std::sin (padPhase) + 0.5 * std::sin (padPhase * 1.5 + 0.3));
+            const double padR = 0.06 * (std::sin (padPhase * 1.003) + 0.5 * std::sin (padPhase * 1.497));
+
+            buf.setSample (0, i, (float) (kick + bass + hat * 0.8 + padL));
+            buf.setSample (1, i, (float) (kick + bass + hat * 1.0 + padR));
+        }
+        proc->processBlock (buf, midi);
+        if (b % 8 == 0)
+            pump (30);
+    }
+    pump (300);
+
+    std::printf ("integrated %.2f LUFS, short-term %.2f, LRA %.2f, TP %.2f dBTP, corr %.2f\n",
+                 proc->loudness.integrated.load(), proc->loudness.shortTerm.load(), proc->loudness.lra.load(),
+                 proc->truePeak.truePeakDb(), proc->correlation.value.load());
+    snap (*ed, "ui_playing.png");
+
+    ed.reset();
+    proc->releaseResources();
+    return 0;
+}
