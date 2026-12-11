@@ -627,7 +627,7 @@ int main()
         check ("analisis: drops detectados", res.drops, 2.0, 0.0);
         check ("analisis: breaks detectados", res.breaks, 2.0, 0.0);
         // ruido blanco: +3 dB/oct por banda + 1,5 de inclinación = 4,5 dB/oct -> 6 octavas = 27 dB
-        check ("analisis: pendiente de ruido blanco 125 Hz - 8 kHz", res.loudSpectrum[(size_t) 29 - 6] - res.loudSpectrum[(size_t) 11], 27.0, 2.0);
+        check ("analisis: pendiente de ruido blanco 125 Hz - 8 kHz", res.loudSpectrum[(size_t) 26] - res.loudSpectrum[(size_t) 8], 27.0, 2.0);
         check ("analisis: mono sin side", res.sideRatio, 0.0, 1.0e-6);
     }
 
@@ -644,14 +644,15 @@ int main()
             float* ch[2] { l.data(), r.data() };
             d.process (ch, 2, n, 16, shaping);
             const double lsb = 1.0 / 32768.0;
-            double e = 0.0, lp = 0.0, el = 0.0;
+            // pasabajos de 4 polos a 200 Hz: el ruido con shaping sube 12 dB/oct y un polo solo deja pasar agudos
+            double e = 0.0, lp1 = 0.0, lp2 = 0.0, lp3 = 0.0, lp = 0.0, el = 0.0;
             onGrid = true;
-            const double a = 1.0 - std::exp (-2.0 * pi * 500.0 / sr);
+            const double a = 1.0 - std::exp (-2.0 * pi * 200.0 / sr);
             for (int i = 0; i < n; ++i)
             {
                 const double x = l[(size_t) i];
                 e += x * x;
-                lp += a * (x - lp);
+                lp1 += a * (x - lp1); lp2 += a * (lp1 - lp2); lp3 += a * (lp2 - lp3); lp += a * (lp3 - lp);
                 el += lp * lp;
                 const double k = x / lsb;
                 if (std::fabs (k - std::round (k)) > 1.0e-3) onGrid = false;
