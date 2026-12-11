@@ -48,7 +48,26 @@ struct Slot
     std::vector<std::pair<juce::String, float>> cmds;
     std::atomic<int> numCmds { 0 };
 
+    std::array<std::atomic<float>, 12> chroma {};   // perfil de notas (para la tonalidad)
+
     juce::String name;   // hilo de mensajes
+};
+
+// Groove del kick: lo publica la instancia del kick y lo usan las demás para el ducking predictivo
+// (sincronizado al transporte de Ableton, sin retraso).
+struct KickGroove
+{
+    std::atomic<int> owner { -1 };                 // lugar de la instancia del kick
+    std::atomic<juce::uint32> pattern { 0 };       // 16 pasos (semicorcheas) de un compás de 4/4
+    std::atomic<float> offsetPpq { 0.0f };         // corrimiento del golpe dentro del paso (negras)
+    std::atomic<float> decayMs { 120.0f };         // del golpe a -12 dB
+    std::atomic<float> fundamentalHz { 0.0f };     // nota del kick
+    std::atomic<float> liveEnv { 0.0f };           // envolvente en vivo 0..1 (respaldo sin transporte)
+
+    // graves del kick (mono, <150 Hz) indexados por la posición de Ableton en muestras
+    static constexpr int kRing = 1 << 15;
+    std::array<float, kRing> ring {};
+    std::atomic<long long> ringLastPos { -1 };
 };
 
 // Foto de los parámetros tocados por un cambio automático, para deshacerlo.
@@ -79,6 +98,7 @@ public:
                 { std::lock_guard<std::mutex> cl (s.cmdMutex); s.cmds.clear(); s.numCmds = 0; }
                 for (auto& b : s.spectrum) b.store (-100.0f);
                 for (auto& b : s.liveSpectrum) b.store (-100.0f);
+                for (auto& c : s.chroma) c.store (0.0f);
                 s.lastAudioMs = 0.0;
                 s.used.store (true);
                 return i;
@@ -93,6 +113,8 @@ public:
         std::lock_guard<std::mutex> lk (claimMutex);
         slots[(size_t) i].used.store (false);
         slots[(size_t) i].serial.fetch_add (1);
+        int me = i;
+        if (groove.owner.compare_exchange_strong (me, -1)) { groove.pattern = 0; groove.ringLastPos = -1; }
     }
 
     Slot& slot (int i) { return slots[(size_t) i]; }
@@ -151,6 +173,8 @@ public:
     std::atomic<int> analyzeCoordinator { -1 };
     std::atomic<double> analyzeStartMs { 0.0 };
     std::atomic<juce::uint32> analyzeDoneSerial { 0 };
+
+    KickGroove groove;
 
     // ---------------------------------------------------------------- historial
     void pushSnapshot (Snapshot s)

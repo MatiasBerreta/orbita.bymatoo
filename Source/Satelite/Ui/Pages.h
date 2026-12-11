@@ -99,4 +99,44 @@ private:
     juce::TextButton autoBtn { "AUTO" };
     juce::Rectangle<int> bandArea, unmaskArea, resArea;
 };
+
+//==============================================================================
+// DINÁMICA: compresor (paralela NY), transient shaper, multibanda y clipper.
+class DynPage : public Page
+{
+public:
+    explicit DynPage (SateliteProcessor& p);
+    void refresh() override { repaint(); }
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    SateliteProcessor& proc;
+    Toggle compOn, autoRel, tsOn, mbOn, clipOn, clipSoft;
+    Knob cThr, cRatio, cAtt, cRel, cKnee, cMakeup, cMix, tsAtt, tsSus, mbF1, mbF2, mbAtt, mbRel, clThr;
+    juce::OwnedArray<Toggle> mbBandOn;
+    juce::OwnedArray<Knob> mbKnobs;
+    juce::TextButton autoBtn { "AUTO" };
+    juce::Rectangle<int> compArea, tsArea, clipArea, mbArea, compMeter, clipMeter;
+    std::array<juce::Rectangle<int>, 3> mbMeters;
+};
+
+//==============================================================================
+// GRAVES: ducking (sidechain / groove del kick / voz), fase kick-bajo, mono, tonalidad.
+class LowPage : public Page
+{
+public:
+    explicit LowPage (SateliteProcessor& p);
+    void refresh() override { repaint(); }
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    SateliteProcessor& proc;
+    Toggle duckOn, duckLow, monoOn, polBtn;
+    ChoiceBox duckSrc;
+    Knob depth, att, hold, rel, freq, monoFreq, phaseDelay;
+    juce::TextButton autoBtn { "AUTO" };
+    juce::Rectangle<int> duckArea, phaseArea, monoArea, keyArea, duckInfo, phaseInfo;
+};
 } // namespace satelite::ui

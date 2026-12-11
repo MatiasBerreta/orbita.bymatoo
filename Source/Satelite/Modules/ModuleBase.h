@@ -83,7 +83,8 @@ struct AutoContext
     double sampleRate = 48000.0, bpm = 0.0;
     const dsp::Analyzer* analyzer = nullptr;   // espectro de entrada (después del trim)
     float activeLufs = -100.0f, peakDb = -100.0f, trimDb = 0.0f;   // peakDb: pico de entrada antes del trim
-    float noiseP10 = -200.0f, levelP90 = -200.0f;   // niveles de 10 ms
+    float noiseP10 = -200.0f, levelP90 = -200.0f;   // niveles de 10 ms (ya corregidos por levelOffset)
+    float levelOffset = 0.0f;   // cambio de trim desde que se midió: sumar a niveles del analizador
     juce::AudioProcessorValueTreeState* state = nullptr;
 
     bool hasSpectrum() const { return analyzer != nullptr && analyzer->numFrames() > 20; }

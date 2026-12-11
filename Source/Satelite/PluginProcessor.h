@@ -10,6 +10,8 @@
 #include "Modules/ModuleBase.h"
 #include "Modules/CleanModule.h"
 #include "Modules/EqModule.h"
+#include "Modules/DynModule.h"
+#include "Modules/LowModule.h"
 
 //==============================================================================
 class SateliteProcessor : public juce::AudioProcessor, private juce::Timer
@@ -69,7 +71,7 @@ public:
     void setMuteOf (int slot, bool m)    { setParamOf (slot, "mute", m ? 1.0f : 0.0f); }
 
     // Automático
-    enum AutoModule { kAutoClean = 1 << 0, kAutoEq = 1 << 1, kAutoAll = 0xffff };
+    enum AutoModule { kAutoClean = 1 << 0, kAutoEq = 1 << 1, kAutoDyn = 1 << 2, kAutoLow = 1 << 3, kAutoAll = 0xffff };
     void startAnalyze();                                   // todas las instancias: medir y ajustar todo
     void balanceNow();                                     // balance con lo medido hasta ahora
     void runAuto (int modules, const juce::String& label, juce::uint32 group = 0);   // esta instancia
@@ -92,11 +94,15 @@ public:
     satelite::dsp::Analyzer analyzer;               // espectro de entrada (después del trim)
     double getSampleRateSafe() const { return sr; }
     std::atomic<double> hostBpm { 0.0 }, hostPpq { 0.0 };
+    satelite::HostInfo testHost;   // los tests pueden simular el transporte
+    bool useTestHost = false;
     std::atomic<bool> hostPlaying { false };
 
     // Módulos
     satelite::CleanModule clean;
     satelite::EqModule eq;
+    satelite::DynModule dyn;
+    satelite::LowModule low;
 
     // Respuesta total de la cadena (para dibujar y estimar el espectro de salida)
     double chainMagnitude (double hz) const { return clean.magnitude (hz) * eq.magnitude (hz); }
@@ -124,6 +130,8 @@ private:
     bool lastTrimAuto = false;
     double holdTimerMs[2] {};
     int publishCounter = 0;
+    float trimAtMeasure = 0.0f;
+    std::atomic<int> cachedType { satelite::kOtro };
 
     juce::SpinLock trackLock;
     juce::String pendingTrackName;

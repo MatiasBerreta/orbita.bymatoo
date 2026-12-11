@@ -28,6 +28,8 @@ SateliteProcessor::SateliteProcessor()
     strength.attach (apvts, "bal_strength");
     clean.attach (apvts);
     eq.attach (apvts);
+    dyn.attach (apvts);
+    low.attach (apvts);
 
     apvts.state.setProperty ("name", "SATELITE", nullptr);
     slotIndex = network->claim();
@@ -70,6 +72,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout SateliteProcessor::createLay
                                                       [] (float v, int) { return String (juce::roundToInt (v)) + " %"; })));
     CleanModule::addParams (l);
     EqModule::addParams (l);
+    DynModule::addParams (l);
+    LowModule::addParams (l);
     return l;
 }
 
@@ -95,6 +99,8 @@ void SateliteProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     analyzer.prepare (sr);
     clean.prepare (sr, samplesPerBlock);
     eq.prepare (sr, samplesPerBlock);
+    dyn.prepare (sr, samplesPerBlock);
+    low.prepare (sr, samplesPerBlock);
     inGain.reset (sr, 0.02);
     outGain.reset (sr, 0.02);
     inGain.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (trim()) * (pol.on() ? -1.0f : 1.0f));
@@ -131,13 +137,24 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         return;
     float* const* x = main.getArrayOfWritePointers();
 
-    if (auto* ph = getPlayHead())
+    HostInfo host;
+    if (useTestHost) host = testHost;
+    else if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
         {
-            if (auto bpm = pos->getBpm()) hostBpm.store (*bpm);
-            hostPlaying.store (pos->getIsPlaying());
-            if (auto ppq = pos->getPpqPosition()) hostPpq.store (*ppq);
+            host.playing = pos->getIsPlaying();
+            if (auto bpm = pos->getBpm()) host.bpm = *bpm;
+            if (auto ppq = pos->getPpqPosition()) host.ppq = *ppq;
+            if (auto ts = pos->getTimeInSamples()) host.timeSamples = *ts;
         }
+    hostBpm.store (host.bpm);
+    hostPlaying.store (host.playing);
+    hostPpq.store (host.ppq);
+    if (useTestHost)   // avanza el transporte simulado
+    {
+        testHost.ppq += n * testHost.bpm / (60.0 * sr);
+        testHost.timeSamples += n;
+    }
 
     if (resetRequested.exchange (false))
     {
@@ -177,6 +194,21 @@ void SateliteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     // ---- 3 EQ (M/S, dinámica, anti-choque, resonancias)
     eq.process (x, numCh, n);
+
+    // ---- 4 DINÁMICA (transientes, compresor/paralela, multibanda, clipper)
+    dyn.process (x, numCh, n);
+
+    // ---- 5 GRAVES (fase, groove del kick, ducking, mono)
+    {
+        const float* const* sc = nullptr;
+        int scCh = 0;
+        if (getBusCount (true) > 1 && getBus (true, 1)->isEnabled())
+        {
+            auto scBuf = getBusBuffer (buffer, true, 1);
+            if (scBuf.getNumChannels() > 0) { sc = scBuf.getArrayOfReadPointers(); scCh = juce::jmin (2, scBuf.getNumChannels()); }
+        }
+        low.process (x, numCh, n, sc, scCh, host, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex, cachedType.load());
+    }
 
     // ---- FADER + mute
     outGain.setTargetValue (faderToGain (fader()) * (mute.on() ? 0.0f : 1.0f));
@@ -256,11 +288,13 @@ void SateliteProcessor::applyChanges (const Changes& changes)
 //==============================================================================
 void SateliteProcessor::resetMeasurement()
 {
+    trimAtMeasure = trim();
     activeSeconds.store (0.0f);
     inPeakMax.store (0.0f);
     resetRequested.store (true);
     analyzer.reset();
     clean.gate.resetHistogram();
+    low.resetLearning();
 }
 
 void SateliteProcessor::applyCommands()
@@ -313,8 +347,10 @@ AutoContext SateliteProcessor::makeAutoContext() const
     c.analyzer = &analyzer;
     c.activeLufs = inLoudness.integrated.load();
     c.peakDb = satk::gainToDb (inPeakMax.load());
-    c.noiseP10 = clean.gate.percentileDb (0.10);
-    c.levelP90 = clean.gate.percentileDb (0.90);
+    c.trimDb = trim();
+    c.levelOffset = trim() - trimAtMeasure;
+    c.noiseP10 = clean.gate.percentileDb (0.10) + c.levelOffset;
+    c.levelP90 = clean.gate.percentileDb (0.90) + c.levelOffset;
     c.state = const_cast<juce::AudioProcessorValueTreeState*> (&apvts);
     c.bpm = hostBpm.load();
     return c;
@@ -328,6 +364,10 @@ void SateliteProcessor::runAuto (int modules, const juce::String& label, juce::u
         for (auto& c : CleanModule::autoSettings (ctx)) all.push_back (c);
     if (modules & kAutoEq)
         for (auto& c : EqModule::autoSettings (ctx)) all.push_back (c);
+    if (modules & kAutoDyn)
+        for (auto& c : DynModule::autoSettings (ctx)) all.push_back (c);
+    if (modules & kAutoLow)
+        for (auto& c : LowModule::autoSettings (ctx, low, slotIndex >= 0 ? &network.getObject() : nullptr, slotIndex)) all.push_back (c);
 
     if (all.empty()) return;
     Snapshot snap { label, group, {} };
@@ -364,6 +404,8 @@ void SateliteProcessor::tick()
     applyCommands();
     eq.updateUnmask (*network, slotIndex, getType(), analyzer);
     eq.updateResonances (analyzer);
+    cachedType.store (getType());
+    low.tick (*network, slotIndex, getType(), analyzer, juce::Time::getMillisecondCounterHiRes());
 
     // análisis global pedido por alguna instancia
     const auto serial = network->analyzeSerial.load();

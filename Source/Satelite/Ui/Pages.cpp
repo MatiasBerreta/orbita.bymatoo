@@ -1,4 +1,5 @@
 #include "Pages.h"
+#include "../Dsp/Key.h"
 
 namespace satelite::ui
 {
@@ -393,6 +394,277 @@ void EqPage::Handles::mouseWheelMove (const juce::MouseEvent&, const juce::Mouse
     {
         const float q = owner.proc.getParam (EqModule::bandId (owner.band, "q")) * (w.deltaY > 0 ? 1.1f : 0.9f);
         p->setValueNotifyingHost (p->convertTo0to1 (juce::jlimit (0.3f, 10.0f, q)));
+    }
+}
+
+//==============================================================================
+DynPage::DynPage (SateliteProcessor& p)
+    : proc (p),
+      compOn (p.apvts, "comp_on", "COMPRESOR"), autoRel (p.apvts, "comp_autorel", "REL AUTO"), tsOn (p.apvts, "ts_on", "TRANSIENTES"),
+      mbOn (p.apvts, "mb_on", "MULTIBANDA"), clipOn (p.apvts, "clip_on", "CLIPPER"), clipSoft (p.apvts, "clip_soft", "SUAVE"),
+      cThr (p.apvts, "comp_thr", "UMBRAL", dbf()), cRatio (p.apvts, "comp_ratio", "RATIO", [] (double v) { return juce::String (v, 1) + ":1"; }),
+      cAtt (p.apvts, "comp_att", "ATAQUE", ms()), cRel (p.apvts, "comp_rel", "RELEASE", ms()), cKnee (p.apvts, "comp_knee", "KNEE", dbf()),
+      cMakeup (p.apvts, "comp_makeup", "MAKEUP", dbf()),
+      cMix (p.apvts, "comp_mix", "MEZCLA", [] (double v) { return juce::String (juce::roundToInt (v)) + " %"; }),
+      tsAtt (p.apvts, "ts_att", "ATAQUE", [] (double v) { return fmtDb (v); }), tsSus (p.apvts, "ts_sus", "SUSTAIN", [] (double v) { return fmtDb (v); }),
+      mbF1 (p.apvts, "mb_f1", "CORTE 1", hz()), mbF2 (p.apvts, "mb_f2", "CORTE 2", hz()),
+      mbAtt (p.apvts, "mb_att", "ATAQUE", ms()), mbRel (p.apvts, "mb_rel", "RELEASE", ms()),
+      clThr (p.apvts, "clip_thr", "UMBRAL", dbf())
+{
+    const char* names[3] { "GRAVES", "MEDIOS", "AGUDOS" };
+    for (int b = 0; b < 3; ++b)
+    {
+        addAndMakeVisible (mbBandOn.add (new Toggle (p.apvts, DynModule::mbId (b, "on"), names[b])));
+        addAndMakeVisible (mbKnobs.add (new Knob (p.apvts, DynModule::mbId (b, "thr"), "UMBRAL", dbf())));
+        addAndMakeVisible (mbKnobs.add (new Knob (p.apvts, DynModule::mbId (b, "ratio"), "RATIO", [] (double v) { return juce::String (v, 1) + ":1"; })));
+        addAndMakeVisible (mbKnobs.add (new Knob (p.apvts, DynModule::mbId (b, "gain"), "GAN.", [] (double v) { return fmtDb (v); })));
+    }
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &compOn, &autoRel, &tsOn, &mbOn, &clipOn, &clipSoft, &cThr, &cRatio, &cAtt,
+                                                                       &cRel, &cKnee, &cMakeup, &cMix, &tsAtt, &tsSus, &mbF1, &mbF2, &mbAtt,
+                                                                       &mbRel, &clThr, &autoBtn })
+        addAndMakeVisible (c);
+    autoBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoDyn, "Auto dinamica: " + proc.getInstanceName()); };
+}
+
+void DynPage::resized()
+{
+    auto r = getLocalBounds().reduced (12);
+    auto top = r.removeFromTop (22);
+    autoBtn.setBounds (top.removeFromRight (90));
+    r.removeFromTop (6);
+    const int kw = 62;
+
+    compArea = r.removeFromTop (112);
+    {
+        auto a = compArea;
+        auto head = a.removeFromTop (24);
+        compOn.setBounds (head.removeFromLeft (120));
+        head.removeFromLeft (6);
+        autoRel.setBounds (head.removeFromLeft (100));
+        compMeter = head.removeFromRight (160).reduced (0, 6);
+        a.removeFromTop (4);
+        KnobRow::layout (a, { &cThr, &cRatio, &cAtt, &cRel, &cKnee, &cMakeup, &cMix }, kw);
+    }
+    r.removeFromTop (8);
+    auto row2 = r.removeFromTop (112);
+    tsArea = row2.removeFromLeft (row2.getWidth() / 2 - 6);
+    row2.removeFromLeft (12);
+    clipArea = row2;
+    {
+        auto a = tsArea;
+        tsOn.setBounds (a.removeFromTop (24).withWidth (120));
+        a.removeFromTop (4);
+        KnobRow::layout (a, { &tsAtt, &tsSus }, kw);
+        auto c = clipArea;
+        auto head = c.removeFromTop (24);
+        clipOn.setBounds (head.removeFromLeft (100));
+        head.removeFromLeft (6);
+        clipSoft.setBounds (head.removeFromLeft (80));
+        clipMeter = head.removeFromRight (100).reduced (0, 6);
+        c.removeFromTop (4);
+        KnobRow::layout (c, { &clThr }, kw);
+    }
+    r.removeFromTop (8);
+    mbArea = r;
+    {
+        auto a = mbArea;
+        auto left = a.removeFromLeft (2 * kw + 10);
+        mbOn.setBounds (left.removeFromTop (24).withWidth (120));
+        left.removeFromTop (4);
+        auto l1 = left.removeFromTop (left.getHeight() / 2);
+        KnobRow::layout (l1, { &mbF1, &mbF2 }, kw);
+        KnobRow::layout (left, { &mbAtt, &mbRel }, kw);
+        a.removeFromLeft (12);
+        const int colW = a.getWidth() / 3;
+        for (int b = 0; b < 3; ++b)
+        {
+            auto col = a.removeFromLeft (colW).reduced (4, 0);
+            auto head = col.removeFromTop (24);
+            mbBandOn[b]->setBounds (head.removeFromLeft (90));
+            mbMeters[(size_t) b] = head.reduced (4, 7);
+            col.removeFromTop (4);
+            KnobRow::layout (col.removeFromTop (80), { mbKnobs[b * 3], mbKnobs[b * 3 + 1], mbKnobs[b * 3 + 2] }, juce::jmin (kw, (col.getWidth() - 12) / 3));
+        }
+    }
+}
+
+void DynPage::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds().toFloat(), "DINAMICA");
+    auto grBar = [&g] (juce::Rectangle<int> r, float grDb, const juce::String& label)
+    {
+        if (r.isEmpty()) return;
+        g.setColour (C::bg);
+        g.fillRoundedRectangle (r.toFloat(), 3.0f);
+        const float p = juce::jlimit (0.0f, 1.0f, -grDb / 18.0f);
+        g.setColour (C::warn);
+        g.fillRoundedRectangle (r.toFloat().withWidth (r.getWidth() * p), 3.0f);
+        g.setColour (C::text);
+        g.setFont (font (10.0f));
+        g.drawText (label + " " + juce::String (grDb, 1) + " dB", r, juce::Justification::centred);
+    };
+    grBar (compMeter, proc.dyn.grComp.load(), "GR");
+    grBar (clipMeter, -proc.dyn.clipNow.load(), "CLIP");
+    for (int b = 0; b < 3; ++b) grBar (mbMeters[(size_t) b], proc.dyn.grMb[(size_t) b].load(), "GR");
+    g.setColour (C::grid);
+    for (auto r : { tsArea, mbArea }) g.drawHorizontalLine (r.getY() - 4, (float) r.getX(), (float) r.getRight());
+}
+
+//==============================================================================
+LowPage::LowPage (SateliteProcessor& p)
+    : proc (p),
+      duckOn (p.apvts, "duck_on", "DUCKING"), duckLow (p.apvts, "duck_low", "SOLO GRAVES"), monoOn (p.apvts, "mono_on", "GRAVES EN MONO"),
+      polBtn (p.apvts, "pol", "POLARIDAD O/"), duckSrc (p.apvts, "duck_src"),
+      depth (p.apvts, "duck_depth", "PROFUND.", dbf()), att (p.apvts, "duck_att", "ATAQUE", ms()), hold (p.apvts, "duck_hold", "HOLD", ms()),
+      rel (p.apvts, "duck_rel", "RELEASE", ms()), freq (p.apvts, "duck_freq", "HASTA", hz()), monoFreq (p.apvts, "mono_freq", "HASTA", hz()),
+      phaseDelay (p.apvts, "phase_delay", "RETARDO", [] (double v) { return juce::String (v, 2) + " ms"; })
+{
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &duckOn, &duckLow, &monoOn, &polBtn, &duckSrc, &depth, &att, &hold, &rel,
+                                                                       &freq, &monoFreq, &phaseDelay, &autoBtn })
+        addAndMakeVisible (c);
+    autoBtn.onClick = [this] { proc.runAuto (SateliteProcessor::kAutoLow, "Auto graves: " + proc.getInstanceName()); };
+}
+
+void LowPage::resized()
+{
+    auto r = getLocalBounds().reduced (12);
+    auto top = r.removeFromTop (22);
+    autoBtn.setBounds (top.removeFromRight (90));
+    r.removeFromTop (6);
+    const int kw = 62;
+    duckArea = r.removeFromTop (130);
+    {
+        auto a = duckArea;
+        auto head = a.removeFromTop (24);
+        duckOn.setBounds (head.removeFromLeft (110));
+        head.removeFromLeft (6);
+        duckSrc.setBounds (head.removeFromLeft (190));
+        head.removeFromLeft (6);
+        duckLow.setBounds (head.removeFromLeft (110));
+        a.removeFromTop (4);
+        auto knobs = a.removeFromLeft (5 * (kw + 6));
+        KnobRow::layout (knobs, { &depth, &att, &hold, &rel, &freq }, kw);
+        duckInfo = a.reduced (10, 0);
+    }
+    r.removeFromTop (8);
+    auto row = r.removeFromTop (120);
+    phaseArea = row.removeFromLeft (row.getWidth() / 2 - 6);
+    row.removeFromLeft (12);
+    monoArea = row;
+    {
+        auto a = phaseArea;
+        auto head = a.removeFromTop (24);
+        polBtn.setBounds (head.removeFromLeft (120));
+        a.removeFromTop (4);
+        phaseDelay.setBounds (a.removeFromLeft (kw));
+        phaseInfo = a.reduced (10, 0);
+        auto m = monoArea;
+        monoOn.setBounds (m.removeFromTop (24).withWidth (150));
+        m.removeFromTop (4);
+        monoFreq.setBounds (m.removeFromLeft (kw));
+    }
+    r.removeFromTop (8);
+    keyArea = r;
+}
+
+void LowPage::paint (juce::Graphics& g)
+{
+    panel (g, getLocalBounds().toFloat(), "GRAVES - DUCKING, FASE, MONO Y TONALIDAD");
+    auto& net = *proc.network;
+    g.setFont (font (11.0f, false));
+
+    // ducking
+    {
+        auto a = duckInfo;
+        static const char* srcNames[] { "Auto", "Sidechain de Ableton", "Groove del kick (predictivo)", "Voz (Red)" };
+        const int used = proc.low.duckSourceUsed.load();
+        juce::String src = used >= 0 && used < 4 ? srcNames[used] : used == -2 ? "Kick en vivo (sin transporte)" : "sin fuente";
+        g.setColour (C::text);
+        g.drawText ("Fuente: " + src, a.removeFromTop (18), juce::Justification::centredLeft);
+        g.drawText ("Ducking ahora: " + juce::String (proc.low.duckNowDb.load(), 1) + " dB", a.removeFromTop (18), juce::Justification::centredLeft);
+        // patrón del kick (16 pasos)
+        const auto pat = net.groove.pattern.load();
+        a.removeFromTop (6);
+        auto cells = a.removeFromTop (16);
+        g.setColour (C::textDim);
+        g.drawText ("Kick:", cells.removeFromLeft (40), juce::Justification::centredLeft);
+        for (int s2 = 0; s2 < 16; ++s2)
+        {
+            auto c = cells.removeFromLeft (14).reduced (1);
+            g.setColour ((pat >> s2) & 1u ? C::accent : (s2 % 4 == 0 ? C::stroke.brighter (0.3f) : C::stroke));
+            g.fillRoundedRectangle (c.toFloat(), 2.0f);
+        }
+        g.setColour (C::textDim);
+        if (pat != 0)
+            g.drawText ("decay " + juce::String (net.groove.decayMs.load(), 0) + " ms", a.removeFromTop (18), juce::Justification::centredLeft);
+        else
+            g.drawText (net.groove.owner.load() >= 0 ? "Aprendiendo el groove: reproduci el tema" : "Sin instancia de tipo Kick en la Red",
+                        a.removeFromTop (18), juce::Justification::centredLeft);
+    }
+
+    // fase kick-bajo
+    {
+        auto a = phaseInfo;
+        g.setColour (C::textDim);
+        g.drawText ("Fase contra el kick (graves < 150 Hz)", a.removeFromTop (18), juce::Justification::centredLeft);
+        if (proc.low.phaseValid)
+        {
+            const float c0 = proc.low.phaseCorr0;
+            g.setColour (c0 < -0.1f ? C::danger : c0 < 0.2f ? C::warn : C::good);
+            g.drawText ("Correlacion " + juce::String (c0, 2) + (c0 < -0.1f ? "  (se cancelan)" : c0 < 0.2f ? "  (floja)" : "  (bien)"),
+                        a.removeFromTop (18), juce::Justification::centredLeft);
+            g.setColour (C::textDim);
+            g.drawText ("Mejor: " + juce::String (proc.low.phaseBestCorr, 2) + " con "
+                            + juce::String (1000.0 * proc.low.phaseBestLag / proc.getSampleRateSafe(), 2) + " ms",
+                        a.removeFromTop (18), juce::Justification::centredLeft);
+        }
+        else g.drawText ("Reproduci el tema con kick y esta pista sonando", a.removeFromTop (18), juce::Justification::centredLeft);
+    }
+
+    // tonalidad del tema y afinación del kick
+    {
+        std::array<float, 12> chroma {};
+        for (int j : net.usedSlots())
+            for (int k = 0; k < 12; ++k) chroma[(size_t) k] += net.slot (j).chroma[(size_t) k].load();
+        const auto key = dsp::detectKey (chroma);
+        auto a = keyArea.reduced (0, 4);
+        g.setColour (C::textDim);
+        g.setFont (font (10.5f, true, 0.12f));
+        g.drawText ("TONALIDAD Y AFINACION DEL KICK", a.removeFromTop (16), juce::Justification::centredLeft);
+        g.setFont (font (13.0f));
+        g.setColour (C::text);
+        g.drawText ("Tonalidad del tema: " + key.name() + (key.tonic >= 0 ? "  (confianza " + juce::String (juce::roundToInt (key.confidence * 100)) + " %)" : juce::String()),
+                    a.removeFromTop (22), juce::Justification::centredLeft);
+        const float kHz = net.groove.fundamentalHz.load();
+        g.setFont (font (12.0f, false));
+        if (kHz > 20.0f)
+        {
+            int note; float cents;
+            dsp::noteOf (kHz, note, cents);
+            juce::String t = "Kick: " + juce::String (kHz, 1) + " Hz = " + dsp::kNoteNames[note] + " (" + (cents >= 0 ? "+" : "") + juce::String (juce::roundToInt (cents)) + " cents)";
+            juce::Colour col = C::good;
+            if (key.tonic >= 0)
+            {
+                const int d = dsp::semitonesTo (note, key.tonic);
+                const int toFifth = dsp::semitonesTo (note, (key.tonic + 7) % 12);
+                if (d == 0 && std::fabs (cents) < 25.0f) t << "  -  afinado en la tonica";
+                else if (toFifth == 0 && std::fabs (cents) < 25.0f) t << "  -  en la quinta: funciona";
+                else
+                {
+                    col = C::warn;
+                    t << "  -  afinalo " << (d > 0 ? "-" : "+") << juce::String (std::abs (d)) << " semitonos";
+                    if (std::fabs (cents) >= 15.0f) t << " y " << (cents > 0 ? "-" : "+") << juce::String (juce::roundToInt (std::fabs (cents))) << " cents";
+                    t << " para que caiga en " << dsp::kNoteNames[key.tonic];
+                }
+            }
+            g.setColour (col);
+            g.drawText (t, a.removeFromTop (20), juce::Justification::centredLeft);
+        }
+        else
+        {
+            g.setColour (C::textDim);
+            g.drawText ("Kick: falta una instancia de tipo Kick reproduciendo", a.removeFromTop (20), juce::Justification::centredLeft);
+        }
     }
 }
 } // namespace satelite::ui

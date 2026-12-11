@@ -4,6 +4,7 @@
 #include "../Source/Satelite/PluginEditor.h"
 #include <cstdio>
 using satelite::EqModule;
+using satelite::LowModule;
 
 static int failures = 0;
 #define CHECK(cond, ...)                                              \
@@ -260,6 +261,75 @@ int main()
         CHECK (found, "supresor de resonancias encuentra y corta 3 kHz");
         setP (*p, "res_on", 0.0f);
     }
+    //==========================================================================
+    std::printf ("Dinamica: compresor, paralela, multibanda, clipper, transientes\n");
+    {
+        auto p = makeProc ("DynTest", 0xff888888);
+        auto toneOut = [&] (double hz, double amp, int blocks = 120)
+        {
+            juce::AudioBuffer<float> b (2, kBlock);
+            double ph = 0.0, sumSq = 0.0, peak = 0.0; long cnt = 0;
+            for (int k = 0; k < blocks; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    ph += 2 * juce::MathConstants<double>::pi * hz / kSr;
+                    const float v = (float) (amp * std::sin (ph));
+                    b.setSample (0, i, v); b.setSample (1, i, v);
+                }
+                p->processBlock (b, midi);
+                if (k > blocks * 3 / 4)
+                    for (int i = 0; i < kBlock; ++i) { const double y = b.getSample (0, i); sumSq += y * y; ++cnt; peak = juce::jmax (peak, std::fabs (y)); }
+            }
+            return std::make_pair (10.0 * std::log10 (sumSq / cnt / (amp * amp * 0.5)), peak);
+        };
+        setP (*p, "comp_on", 1.0f); setP (*p, "comp_thr", -20.0f); setP (*p, "comp_ratio", 4.0f);
+        setP (*p, "comp_knee", 0.0f); setP (*p, "comp_att", 1.0f); setP (*p, "comp_makeup", 0.0f); setP (*p, "comp_mix", 100.0f);
+        const double gr = toneOut (1000.0, 0.5).first;
+        CHECK (std::fabs (gr + 8.25) < 1.0, "compresor 4:1, 11 dB sobre el umbral: %.2f dB (teorico -8.25)", gr);
+        setP (*p, "comp_mix", 50.0f);
+        const double par = toneOut (1000.0, 0.5).first;
+        CHECK (par > gr + 3.0 && par < -1.0, "paralela 50 %%: %.2f dB (menos reduccion, mismo color)", par);
+        setP (*p, "comp_on", 0.0f); setP (*p, "comp_mix", 100.0f);
+
+        setP (*p, "mb_on", 1.0f);
+        bool flat = true;
+        for (double f : { 50.0, 120.0, 1000.0, 2500.0, 8000.0 }) { const double d = toneOut (f, 0.25).first; if (std::fabs (d) > 0.15) flat = false; }
+        CHECK (flat, "multibanda sin compresion: suma plana (LR4)");
+        setP (*p, "mb_low_on", 1.0f); setP (*p, "mb_low_thr", -30.0f); setP (*p, "mb_low_ratio", 10.0f);
+        const double sub = toneOut (50.0, 0.5).first, mid = toneOut (1000.0, 0.5).first;
+        CHECK (sub < -6.0 && std::fabs (mid) < 0.3, "multibanda: solo el sub se comprime (50 Hz %.1f dB, 1 kHz %.2f dB)", sub, mid);
+        setP (*p, "mb_on", 0.0f); setP (*p, "mb_low_on", 0.0f);
+
+        setP (*p, "clip_on", 1.0f); setP (*p, "clip_thr", -6.0f); setP (*p, "clip_soft", 1.0f);
+        const double pk = toneOut (100.0, 1.0).second;
+        CHECK (pk < 0.505, "clipper suave a -6 dBFS: pico %.3f", pk);
+        setP (*p, "clip_on", 0.0f);
+
+        // transientes: +6 dB de ataque levanta los golpes
+        auto pulsePeak = [&]
+        {
+            juce::AudioBuffer<float> b (2, kBlock);
+            double peak = 0.0;
+            for (int k = 0; k < 100; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    const int t = (k * kBlock + i) % 12000;
+                    const float v = (float) (0.3 * std::exp (-t / 2000.0) * std::sin (2 * juce::MathConstants<double>::pi * 80.0 * t / kSr));
+                    b.setSample (0, i, v); b.setSample (1, i, v);
+                }
+                p->processBlock (b, midi);
+                if (k > 50) peak = juce::jmax (peak, (double) b.getMagnitude (0, 0, kBlock));
+            }
+            return peak;
+        };
+        const double before = pulsePeak();
+        setP (*p, "ts_on", 1.0f); setP (*p, "ts_att", 6.0f);
+        const double after = pulsePeak();
+        CHECK (after > before * 1.25, "transient shaper: ataque +6 dB sube el golpe (%.3f -> %.3f)", before, after);
+        setP (*p, "ts_on", 0.0f);
+    }
     {
         // anti-choque: voz (manda) y pad en la misma zona
         auto voz = makeProc ("Vocal", 0xffffffff);
@@ -291,6 +361,84 @@ int main()
         run (120, false);
         CHECK (pad->eq.unmaskGainNow() > -0.5f, "anti-choque: suelta cuando la voz calla (%.1f dB)", pad->eq.unmaskGainNow());
         CHECK (voz->eq.unmaskWith < 0, "la voz (mas prioridad) no se corta");
+    }
+
+    //==========================================================================
+    std::printf ("Graves: groove del kick, ducking predictivo, fase kick/bajo, mono\n");
+    {
+        auto kick = makeProc ("Kick", 0xffff0000);
+        auto bass = makeProc ("Bass", 0xffffff00);
+        for (auto* pr : { kick.get(), bass.get() })
+        {
+            pr->useTestHost = true;
+            pr->testHost.playing = true; pr->testHost.bpm = 140.0; pr->testHost.ppq = 0.0; pr->testHost.timeSamples = 0;
+        }
+        // el bajo es el kick con la polaridad invertida (cancelación total en los graves)
+        Source ks { Source::Kick, -3.0f };
+        juce::AudioBuffer<float> bk (2, kBlock), bb (2, kBlock);
+        long long t = 0;
+        const int blocks = (int) (8 * 4 * 60.0 / 140.0 * kSr / kBlock);   // 8 compases
+        for (int k = 0; k < blocks; ++k, t += kBlock)
+        {
+            ks.render (bk, t);
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < kBlock; ++i) bb.setSample (c, i, -bk.getSample (c, i));
+            kick->processBlock (bk, midi);
+            bass->processBlock (bb, midi);
+            if (k % 10 == 0) { kick->tick(); bass->tick(); }
+        }
+        juce::Thread::sleep (1100);
+        kick->tick(); bass->tick();
+        auto& g = kick->network->groove;
+        CHECK (g.owner.load() == kick->getSlot(), "el kick es el dueno del groove");
+        CHECK (g.pattern.load() == 0x1111u, "patron aprendido: 4 en el piso (0x%04X)", (unsigned) g.pattern.load());
+        CHECK (g.fundamentalHz.load() > 38.0f && g.fundamentalHz.load() < 70.0f, "nota del kick: %.1f Hz", g.fundamentalHz.load());
+        juce::Thread::sleep (2100);
+        bass->tick();
+        CHECK (bass->low.phaseValid && bass->low.phaseCorr0 < -0.8f, "fase: kick y bajo se cancelan (correlacion %.2f)", bass->low.phaseCorr0);
+        bass->runAuto (SateliteProcessor::kAutoLow, "test graves");
+        CHECK (bass->getParam ("pol") > 0.5f, "auto graves: invierte la polaridad del bajo");
+        CHECK (bass->getParam ("duck_on") > 0.5f, "auto graves: ducking del bajo prendido");
+
+        // ducking predictivo: tono constante en el bajo, se mide la ganancia sobre el golpe y entre golpes
+        setP (*bass, "duck_src", 2.0f); setP (*bass, "duck_depth", 12.0f); setP (*bass, "duck_low", 0.0f);
+        setP (*bass, "duck_att", 2.0f); setP (*bass, "duck_hold", 10.0f); setP (*bass, "duck_rel", 80.0f);
+        setP (*bass, "pol", 0.0f); setP (*bass, "mono_on", 0.0f); setP (*bass, "hpf_on", 0.0f);
+        const double spb = 60.0 / 140.0 * kSr;   // muestras por negra
+        bass->testHost.ppq = 0.0; bass->testHost.timeSamples = 0;
+        double onHit = 1.0, between = 0.0;
+        for (int k = 0; k < 200; ++k)
+        {
+            for (int c = 0; c < 2; ++c) juce::FloatVectorOperations::fill (bb.getWritePointer (c), 0.25f, kBlock);
+            const double ppq0 = bass->testHost.ppq;
+            bass->processBlock (bb, midi);
+            if (k < 40) continue;
+            for (int i = 0; i < kBlock; ++i)
+            {
+                const double ppq = ppq0 + i / spb, frac = ppq - std::floor (ppq);
+                const double gl = bb.getSample (0, i) / 0.25;
+                if (frac < 0.01) onHit = juce::jmin (onHit, gl);
+                if (frac > 0.6 && frac < 0.9) between = juce::jmax (between, gl);
+            }
+        }
+        CHECK (20 * std::log10 (onHit) < -10.0, "ducking groove: -%.1f dB sobre el golpe", -20 * std::log10 (onHit));
+        CHECK (between > 0.97, "ducking groove: libre entre golpes (%.3f)", between);
+        CHECK (bass->low.duckSourceUsed.load() == LowModule::kSrcGroove, "ducking usa el groove del kick");
+
+        // graves en mono: Side a 50 Hz desaparece, Side a 2 kHz queda
+        setP (*bass, "duck_on", 0.0f); setP (*bass, "mono_on", 1.0f); setP (*bass, "mono_freq", 120.0f);
+        auto sideLeft = [&] (double hz)
+        {
+            double ph = 0.0, pk = 0.0;
+            for (int k = 0; k < 80; ++k)
+            {
+                for (int i = 0; i < kBlock; ++i) { ph += 2 * juce::MathConstants<double>::pi * hz / kSr; const float v = 0.3f * (float) std::sin (ph); bb.setSample (0, i, v); bb.setSample (1, i, -v); }
+                bass->processBlock (bb, midi);
+                if (k > 60) pk = juce::jmax (pk, (double) bb.getMagnitude (0, 0, kBlock));
+            }
+            return 20 * std::log10 (pk / 0.3 + 1e-9);
+        };
+        const double s50 = sideLeft (50.0), s2k = sideLeft (2000.0);
+        CHECK (s50 < -20.0 && std::fabs (s2k) < 0.5, "graves en mono: Side 50 Hz %.1f dB, 2 kHz %.2f dB", s50, s2k);
     }
 
     //==========================================================================
@@ -374,6 +522,10 @@ int main()
         CHECK (procs[3]->getParam ("lpf_on") < 0.5f, "lead: sin low-pass");
         CHECK (procs[2]->getParam ("gate_on") > 0.5f, "hat con pausas: gate prendido (umbral %.1f dB)", procs[2]->getParam ("gate_thr"));
         CHECK (procs[4]->getParam ("gate_on") < 0.5f, "pad: sin gate");
+        CHECK (procs[0]->getParam ("comp_on") > 0.5f && procs[0]->getParam ("comp_ratio") <= 2.5f, "kick: compresion suave");
+        CHECK (procs[1]->getParam ("mb_on") > 0.5f && procs[1]->getParam ("mb_low_on") > 0.5f, "bajo: multibanda solo en el sub");
+        CHECK (procs[2]->getParam ("comp_on") < 0.5f && procs[2]->getParam ("ts_on") > 0.5f, "hat: sin compresor, transientes ajustados");
+        CHECK (procs[3]->getParam ("unmask_on") > 0.5f && procs[0]->getParam ("unmask_on") < 0.5f, "anti-choque en el lead, no en el kick");
 
         const auto labels = procs[0]->network->historyLabels();
         CHECK (labels.size() >= 2, "historial con %d cambios", (int) labels.size());

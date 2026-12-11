@@ -312,7 +312,7 @@ public:
                 ch.push_back ({ bandId (1, "freq"), (float) f }); ch.push_back ({ bandId (1, "gain"), cut });
                 ch.push_back ({ bandId (1, "q"), 1.2f });     ch.push_back ({ bandId (1, "ms"), (float) kStereo });
                 ch.push_back ({ bandId (1, "dyn"), 1.0f });
-                ch.push_back ({ bandId (1, "thr"), juce::jlimit (-70.0f, 0.0f, a.bandDb (f / 1.3, f * 1.3) - 3.0f) });
+                ch.push_back ({ bandId (1, "thr"), juce::jlimit (-70.0f, 0.0f, a.bandDb (f / 1.3, f * 1.3) + c.levelOffset - 3.0f) });
             }
             // Estridencia (2-5 kHz)
             findBump (2000.0, 5000.0, f, bump);
@@ -323,7 +323,7 @@ public:
                 ch.push_back ({ bandId (2, "freq"), (float) f }); ch.push_back ({ bandId (2, "gain"), cut });
                 ch.push_back ({ bandId (2, "q"), 2.0f });     ch.push_back ({ bandId (2, "ms"), (float) kStereo });
                 ch.push_back ({ bandId (2, "dyn"), 1.0f });
-                ch.push_back ({ bandId (2, "thr"), juce::jlimit (-70.0f, 0.0f, a.bandDb (f / 1.2, f * 1.2) - 3.0f) });
+                ch.push_back ({ bandId (2, "thr"), juce::jlimit (-70.0f, 0.0f, a.bandDb (f / 1.2, f * 1.2) + c.levelOffset - 3.0f) });
             }
             // Aire suave en voz y leads si les falta arriba de 8 kHz
             if ((t == kVoz || t == kLead) && lvl (8000.0, 16000.0) < lvl (1000.0, 4000.0) - 6.0f && a.bandDb (8000.0, 16000.0) > -90.0f)
