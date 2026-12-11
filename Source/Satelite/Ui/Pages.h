@@ -23,7 +23,11 @@ private:
     std::vector<std::pair<int, juce::uint32>> rowKeys;
     juce::TextButton balanceBtn { "BALANCE AUTOMATICO" }, undoBtn { "DESHACER" };
     Knob strengthKnob;
-    juce::Rectangle<int> footer;
+    juce::Rectangle<int> footer, askArea;
+    juce::TextEditor askBox;
+    juce::TextButton askBtn { "HACER" };
+    juce::String askReply;
+    void ask();
 };
 
 //==============================================================================
@@ -174,6 +178,24 @@ private:
     Knob rvSend, rvDecay, rvSize, rvDamp, rvPre, rvHp, rvLp, rvDuck, rvWidth, dlSend, dlFb, dlHp, dlLp, dlDuck;
     juce::TextButton autoBtn { "AUTO" };
     juce::Rectangle<int> rvArea, dlArea, rvInfo, dlInfo, duckMeter;
+};
+
+//==============================================================================
+// MEZCLA: rider de volumen, secciones (drop / break), salida (headroom), A/B igualado y referencia.
+class MixPage : public Page
+{
+public:
+    explicit MixPage (SateliteProcessor& p);
+    void refresh() override { repaint(); }
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    SateliteProcessor& proc;
+    Toggle rdOn, secOn, abBtn, refOn;
+    Knob rdTarget, rdRange, rdSpeed, secDrop, secBreak, secSpace, outGain;
+    juce::TextButton autoBtn { "AUTO" }, matchBtn { "IGUALAR TONO" };
+    juce::Rectangle<int> rdArea, secArea, outArea, refArea, rdMeter, secInfo, abInfo, refGraph;
 };
 
 //==============================================================================

@@ -14,6 +14,8 @@
 #include "Modules/ColorModule.h"
 #include "Modules/StereoModule.h"
 #include "Modules/SpaceModule.h"
+#include "Modules/MixModule.h"
+#include "Assistant.h"
 #include "Modules/LowModule.h"
 
 //==============================================================================
@@ -75,7 +77,7 @@ public:
     void setMuteOf (int slot, bool m)    { setParamOf (slot, "mute", m ? 1.0f : 0.0f); }
 
     // Automático
-    enum AutoModule { kAutoClean = 1 << 0, kAutoEq = 1 << 1, kAutoDyn = 1 << 2, kAutoLow = 1 << 3, kAutoColor = 1 << 4, kAutoStereo = 1 << 5, kAutoSpace = 1 << 6, kAutoAll = 0xffff };
+    enum AutoModule { kAutoClean = 1 << 0, kAutoEq = 1 << 1, kAutoDyn = 1 << 2, kAutoLow = 1 << 3, kAutoColor = 1 << 4, kAutoStereo = 1 << 5, kAutoSpace = 1 << 6, kAutoMix = 1 << 7, kAutoRef = 1 << 8, kAutoAll = 0xffff };
     void startAnalyze();                                   // todas las instancias: medir y ajustar todo
     void balanceNow();                                     // balance con lo medido hasta ahora
     void runAuto (int modules, const juce::String& label, juce::uint32 group = 0);   // esta instancia
@@ -109,6 +111,19 @@ public:
     satelite::ColorModule color;
     satelite::StereoModule stereo;
     satelite::SpaceModule space;
+    satelite::MixModule mix;
+    satelite::dsp::Analyzer refAnalyzer;   // referencia (entra por el sidechain)
+
+    // Referencia: diferencia de tono (dB) entre la referencia y esta salida, en 9 bandas de octava
+    static constexpr int kRefBands = 9;
+    static double refBandLo (int b) { return 31.25 * std::pow (2.0, b); }
+    bool referenceDiff (std::array<float, kRefBands>& diff) const;
+    satelite::Changes referenceMatch() const;
+
+    // Pedidos en texto ("bajá un poco el hat", "subí el lead en el drop"): aplica y devuelve la respuesta
+    juce::String runCommand (const juce::String& text);
+    satelite::PRef refOn;
+    int sectionCandidate = 0, sectionTicks = 0;
     satelite::LowModule low;
 
     // Respuesta total de la cadena (para dibujar y estimar el espectro de salida)

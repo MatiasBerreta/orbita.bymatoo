@@ -42,6 +42,8 @@ struct Slot
     // parámetros publicados
     std::atomic<float> faderDb { 0.0f }, trimDb { 0.0f };
     std::atomic<bool> muted { false };
+    std::atomic<float> secDropDb { 0.0f }, secBreakDb { 0.0f };
+    std::atomic<bool> secOn { false };
 
     // órdenes de otras instancias: (id de parámetro, valor). La dueña las aplica en su hilo de mensajes.
     std::mutex cmdMutex;
